@@ -539,8 +539,11 @@ internal sealed unsafe partial class BulkEngine : ChannelEngine, IBulkCancelSink
         }
 
         DrainControl(ref flush);
-        ReadTransport();
-        RefillBudget(flush.NowMicros);
+        if (_liveSends > 0)
+        {
+            ReadTransport();
+            RefillBudget(flush.NowMicros);
+        }
 
         // Every live transfer is looked at below (a transfer a request just started included), and so is every cancel asked
         // for before this point: the exchange is a full fence, so the transfers' own flags are read after it.
@@ -933,9 +936,8 @@ internal sealed unsafe partial class BulkEngine : ChannelEngine, IBulkCancelSink
     }
 
     /// <summary>
-    /// Reads the transport's congestion window and RTT <b>once</b> per pass: the send window and the rate budget both need
-    /// them, and one statistics call per flush is enough (ADR 0008 invariant 9 reads the clock once per pass for the same
-    /// reason).
+    /// Reads the congestion window and RTT once per flush with active bulk sends. The send window and rate budget
+    /// share this snapshot because querying transport statistics can block on the transport worker.
     /// </summary>
     private void ReadTransport()
     {

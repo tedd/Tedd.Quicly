@@ -515,6 +515,8 @@ internal sealed unsafe class BulkRefusalTransport(ITransport inner, ITransportSi
     /// <summary>Report all-zero statistics — no congestion window, no RTT — like a transport that measures nothing.</summary>
     public bool ReportNoStatistics { get; set; }
 
+    public int StatisticsReads { get; private set; }
+
     /// <summary>Refuse every <c>BulkProgress</c> control datagram (PROTOCOL.md §2.3: <c>0x00 0x05 ...</c>) this end sends.</summary>
     public bool FailProgressDatagrams { get; set; }
 
@@ -601,6 +603,7 @@ internal sealed unsafe class BulkRefusalTransport(ITransport inner, ITransportSi
 
     public void GetStatistics(out TransportStatistics statistics)
     {
+        StatisticsReads++;
         if (ReportNoStatistics)
         {
             statistics = default;

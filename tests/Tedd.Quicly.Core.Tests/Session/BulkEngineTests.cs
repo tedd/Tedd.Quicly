@@ -20,6 +20,31 @@ namespace Tedd.Quicly.Core.Tests.Session;
 public class BulkEngineTests
 {
     [Fact]
+    public async Task Flush_Reads_Transport_Statistics_Only_While_Sending_Bulk()
+    {
+        BulkRefusalConnector? connector = null;
+        using SessionHarness h = new(
+            table: BulkTables.Main,
+            client: BulkKit.Quiet,
+            server: BulkKit.Receiver(AcceptRouter.Pattern()),
+            connector: inner => connector = new BulkRefusalConnector(inner));
+        BulkRefusalTransport transport = connector!.Transport!;
+        int reads = transport.StatisticsReads;
+        h.Client.Flush();
+        Assert.Equal(reads, transport.StatisticsReads);
+
+        BulkTransfer transfer = await h.Client.BeginBulkSendAsync(new BulkDescriptor(5, 1, 1, 1024), new PatternSource(1024));
+        h.Client.Flush();
+        Assert.Equal(reads + 1, transport.StatisticsReads);
+        Assert.True(h.RunUntil(() => transfer.IsFinished && BulkKit.SendTransfers(h.Client, 5) == 0));
+        Assert.Equal(BulkStatus.Completed, transfer.Status);
+
+        reads = transport.StatisticsReads;
+        h.Client.Flush();
+        Assert.Equal(reads, transport.StatisticsReads);
+    }
+
+    [Fact]
     public void A_Transfer_Object_Finishes_Exactly_Once()
     {
         BulkTransfer transfer = new(new BulkDescriptor(5, 1, 1, 10), transferId: 1, length: 10);

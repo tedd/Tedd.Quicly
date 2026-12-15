@@ -348,7 +348,7 @@ public class BulkLimitTests
     /// <see cref="A_Transport_That_Measures_Nothing_Moves_Bulk_At_The_Floor"/>.
     /// </summary>
     [Fact]
-    public void The_Bulk_Rate_Floors_A_Derived_Estimate_And_Is_Off_For_An_Unbounded_One()
+    public async Task The_Bulk_Rate_Floors_A_Derived_Estimate_And_Is_Off_For_An_Unbounded_One()
     {
         // A one-second one-way delay over a 64 kbit/s link: the estimate (congestion window ÷ RTT, halved by the default
         // share) is a few kilobytes a second, so the floor is what the bucket runs at.
@@ -357,7 +357,7 @@ public class BulkLimitTests
             table: BulkTables.Main,
             client: BulkKit.Quiet,
             server: BulkKit.Quiet);
-        slow.Run(5_000);
+        await StartSend(slow);
         Assert.Equal(16 * Kib, BulkKit.Engine(slow.Client).RatePerSecond);
 
         // An explicit cap is an explicit cap, floor or no floor.
@@ -370,14 +370,20 @@ public class BulkLimitTests
                 o.BulkMaxBytesPerSecond = 4 * Kib;
             },
             server: BulkKit.Quiet);
-        capped.Run(5_000);
+        await StartSend(capped);
         Assert.Equal(4 * Kib, BulkKit.Engine(capped.Client).RatePerSecond);
 
         // A zero-delay link reports a congestion window and an RTT below a microsecond: the window crosses in no time, so the
         // estimate has no bound and there is no rate to hold a transfer to.
         using SessionHarness free = new(table: BulkTables.Main, client: BulkKit.Quiet, server: BulkKit.Quiet);
-        free.Run(5_000);
+        await StartSend(free);
         Assert.Equal(0, BulkKit.Engine(free.Client).RatePerSecond);
+    }
+
+    private static async Task StartSend(SessionHarness h)
+    {
+        await h.Client.BeginBulkSendAsync(new BulkDescriptor(5, 1, 1, Kib), new PatternSource(Kib));
+        h.Client.Flush();
     }
 
     /// <summary>
@@ -743,7 +749,7 @@ public class BulkLimitTests
             server: BulkKit.Quiet,
             connector: inner => capped = new BulkRefusalConnector(inner));
         capped!.Transport!.ReportNoStatistics = true;
-        withCap.Run(5_000);
+        await StartSend(withCap);
         Assert.Equal(Mib / 2, BulkKit.Engine(withCap.Client).RatePerSecond);
     }
 

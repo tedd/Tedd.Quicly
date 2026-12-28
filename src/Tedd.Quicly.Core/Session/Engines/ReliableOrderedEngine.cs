@@ -811,8 +811,9 @@ internal sealed unsafe partial class ReliableOrderedEngine : ChannelEngine
     private void CompleteCoalescedMembers(int first)
     {
         SendEntryTable entries = _core.Entries;
-        NativeArray<int> links = entries.Next;
-        NativeArray<BufferLease> leases = entries.Leases;
+        SendEntry* entryPtr = entries.Entries.Pointer;
+        int* links = entries.Next.Pointer;
+        BufferLease* leases = entries.Leases.Pointer;
         BufferLease[] batch = t_coalescedReturnBatch ?? AllocateCoalescedReturnBatch();
         ref BufferLease batchRef = ref MemoryMarshal.GetArrayDataReference(batch);
         int batchCount = 0;
@@ -821,11 +822,13 @@ internal sealed unsafe partial class ReliableOrderedEngine : ChannelEngine
         while (m >= 0)
         {
             int next = links[m];
-            entries[m].Aux1 = Finished;
-            BufferLease lease = leases[m];
-            if (!lease.IsEmpty)
+            SendEntry* entry = entryPtr + m;
+            entry->Aux1 = Finished;
+            byte internalFlags = entry->InternalFlags;
+            if ((internalFlags & SendEntry.InternalHasLease) != 0)
             {
-                leases[m] = BufferLease.Empty;
+                entry->InternalFlags = (byte)(internalFlags & ~SendEntry.InternalHasLease);
+                BufferLease lease = leases[m];
                 Unsafe.Add(ref batchRef, (nuint)(uint)batchCount) = lease;
                 batchCount++;
                 batchBytes += lease.Length;
@@ -838,7 +841,13 @@ internal sealed unsafe partial class ReliableOrderedEngine : ChannelEngine
                 }
             }
 
-            _core.CompleteEntry(m, DeliveryStatus.Delivered);
+            if (((internalFlags & SendEntry.InternalHasShared) | (byte)(entry->Flags & SendEntryFlags.Pinned)) != 0)
+            {
+                _core.ReleaseCommittedNonLeasePayload(m);
+            }
+
+            // Coalesced members are always untracked and still in SendEntryState.Filling (only the carrier was published).
+            entries.Discard(m);
             m = next;
         }
 

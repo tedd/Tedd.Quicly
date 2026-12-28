@@ -88,6 +88,10 @@ public unsafe struct SendEntry
     public const int FlagsOffset = 10;
     /// <summary>Byte offset of <see cref="HeaderLength"/>.</summary>
     public const int HeaderLengthOffset = 11;
+    /// <summary>Internal flag stored in <see cref="InternalFlags"/>: <see cref="SendEntryTable.Leases"/> holds a live send lease.</summary>
+    internal const byte InternalHasLease = 1;
+    /// <summary>Internal flag stored in <see cref="InternalFlags"/>: <c>PeerCore._sharedTables</c> holds a live shared reference.</summary>
+    internal const byte InternalHasShared = 2;
     /// <summary>Byte offset of <see cref="Header"/>; <see cref="Payload"/> follows immediately.</summary>
     public const int HeaderOffset = 16;
     /// <summary>Byte offset of <see cref="Payload"/>.</summary>
@@ -109,6 +113,9 @@ public unsafe struct SendEntry
 
     /// <summary>Number of valid bytes in the slot's header block (0 … <see cref="SendEntryTable.HeaderBlockSize"/>).</summary>
     [FieldOffset(HeaderLengthOffset)] public byte HeaderLength;
+
+    /// <summary>Internal payload-attachment flags (game thread only; uses 1 of the 4 reserved header bytes).</summary>
+    [FieldOffset(12)] internal byte InternalFlags;
 
     /// <summary>First of the two contiguous transport segments (<c>QUIC_BUFFER[0]</c>): the encoded header.</summary>
     [FieldOffset(HeaderOffset)] public TransportSegment Header;

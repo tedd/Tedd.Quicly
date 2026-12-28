@@ -1237,9 +1237,13 @@ internal sealed unsafe class PeerCore : IDisposable
     /// <param name="length">Bytes needed.</param>
     /// <param name="lease">The lease, or empty.</param>
     /// <returns><see langword="false"/> when the budget or the pool is exhausted.</returns>
-    public bool TryRentSend(int length, out BufferLease lease)
+    public bool TryRentSend(int length, out BufferLease lease) =>
+        TryRentSendWithPointer(length, out lease, out _);
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal bool TryRentSendWithPointer(int length, out BufferLease lease, out byte* pointer)
     {
-        if (!_allocator.TryRent(length, out lease))
+        if (!_allocator.TryRentWithPointer(length, out lease, out pointer))
         {
             return false;
         }
@@ -1251,6 +1255,7 @@ internal sealed unsafe class PeerCore : IDisposable
                 Interlocked.Add(ref _sendBytes, -lease.Length);
                 _allocator.Return(in lease);
                 lease = BufferLease.Empty;
+                pointer = null;
                 return false;
             }
 
@@ -1261,6 +1266,7 @@ internal sealed unsafe class PeerCore : IDisposable
         {
             _allocator.Return(in lease);
             lease = BufferLease.Empty;
+            pointer = null;
             return false;
         }
 
@@ -1335,9 +1341,13 @@ internal sealed unsafe class PeerCore : IDisposable
     /// <param name="length">Bytes needed.</param>
     /// <param name="lease">The lease, or empty.</param>
     /// <returns><see langword="false"/> when the budget or the pool is exhausted.</returns>
-    public bool TryRentReceive(int length, out BufferLease lease)
+    public bool TryRentReceive(int length, out BufferLease lease) =>
+        TryRentReceiveWithPointer(length, out lease, out _);
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal bool TryRentReceiveWithPointer(int length, out BufferLease lease, out byte* pointer)
     {
-        if (!_allocator.TryRent(length, out lease))
+        if (!_allocator.TryRentWithPointer(length, out lease, out pointer))
         {
             return false;
         }
@@ -1347,6 +1357,7 @@ internal sealed unsafe class PeerCore : IDisposable
             Interlocked.Add(ref _receiveBytes, -lease.Length);
             _allocator.Return(in lease);
             lease = BufferLease.Empty;
+            pointer = null;
             return false;
         }
 

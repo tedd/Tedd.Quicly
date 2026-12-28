@@ -340,14 +340,14 @@ internal sealed unsafe class DatagramPacker
             return false;
         }
 
-        if (!_core.TryRentSend(_maxPayload, out BufferLease lease))
+        if (!_core.TryRentSendWithPointer(_maxPayload, out BufferLease lease, out byte* buffer))
         {
             _core.DiscardEntry(slot);
             return false;
         }
 
         _core.AttachLease(slot, in lease, 0);
-        _buffer = _core.GetPointer(in lease);
+        _buffer = buffer;
         _length = PackedContainer.WriteHeader(new Span<byte>(_buffer, _maxPayload), _tick, _hasTick);
         _count = 0;
         _container = slot;

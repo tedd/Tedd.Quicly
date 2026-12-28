@@ -581,14 +581,14 @@ internal abstract unsafe partial class DatagramEngine : ChannelEngine
         BufferLease lease = BufferLease.Empty;
         if (!payload.IsEmpty)
         {
-            if (!_core.TryRentReceive(payload.Length, out lease))
+            if (!_core.TryRentReceiveWithPointer(payload.Length, out lease, out byte* dst))
             {
                 _core.Counters.OutOfReceiveBuffers++;
                 counters.OutOfBuffers++;
                 return;
             }
 
-            payload.CopyTo(_core.GetSpan(in lease));
+            payload.CopyTo(new Span<byte>(dst, payload.Length));
         }
 
         ReceiveEntry entry = default;

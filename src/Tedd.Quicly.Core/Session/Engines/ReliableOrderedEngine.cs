@@ -712,9 +712,8 @@ internal sealed unsafe partial class ReliableOrderedEngine : ChannelEngine
         bool coalesced = false;
         BufferLease coalescedLease = BufferLease.Empty;
         int submittedSegments = used;
-        if (canCoalesce && members >= 2 && bytes <= 4096 && _core.TryRentSend((int)bytes, out coalescedLease))
+        if (canCoalesce && members >= 2 && bytes <= 4096 && _core.TryRentSendWithPointer((int)bytes, out coalescedLease, out byte* dst))
         {
-            byte* dst = _core.GetPointer(in coalescedLease);
             int offset = 0;
             for (int seg = 0; seg < used; seg++)
             {
@@ -1255,14 +1254,14 @@ internal sealed unsafe partial class ReliableOrderedEngine : ChannelEngine
         BufferLease lease = BufferLease.Empty;
         if (length > 0)
         {
-            if (!_core.TryRentReceive(staging, out lease))
+            if (!_core.TryRentReceiveWithPointer(staging, out lease, out byte* dst))
             {
                 _core.CancelReservation();
                 message.PendLength = staging;
                 return StreamConsume.Pend;
             }
 
-            message.Chunk.CopyTo(new Span<byte>(_core.GetPointer(in lease), length));
+            message.Chunk.CopyTo(new Span<byte>(dst, length));
         }
 
         if (credited)

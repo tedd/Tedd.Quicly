@@ -232,13 +232,12 @@ internal static unsafe class EnginePayload
             return true;
         }
 
-        if (!core.TryRentSend(length, out BufferLease lease))
+        if (!core.TryRentSendWithPointer(length, out BufferLease lease, out byte* target))
         {
             return false;
         }
 
-        // The lease is at least `length` bytes (TryRentSend), so one address lookup serves both the copy and the entry.
-        byte* target = core.GetPointer(in lease);
+        // The lease is at least `length` bytes (TryRentSend), and its pointer was computed during rent.
         payload.Lease = lease;
         payload.Rented = true;
         payload.Pointer = target;

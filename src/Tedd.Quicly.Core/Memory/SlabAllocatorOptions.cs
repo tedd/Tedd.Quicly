@@ -1,3 +1,5 @@
+using System.Numerics;
+
 namespace Tedd.Quicly.Core.Memory;
 
 /// <summary>One size class of a <see cref="SlabAllocator"/>: a block size and how many blocks to reserve.</summary>
@@ -22,13 +24,21 @@ public sealed class SlabAllocatorOptions
     public const int MaxFreeListShards = 64;
 
     /// <summary>
+    /// Hardware-adaptive default for <see cref="FreeListShards"/>: next power of two scaling with physical core count
+    /// (<c>ProcessorCount / 2</c>), clamped to <c>[8, 32]</c> so multi-threaded servers avoid contention without
+    /// starving single-producer bursts or bloating per-class shard headers.
+    /// </summary>
+    public static int DefaultFreeListShards =>
+        Math.Clamp((int)BitOperations.RoundUpToPowerOf2((uint)Math.Max(1, Environment.ProcessorCount >> 1)), 8, 32);
+
+    /// <summary>
     /// Number of independent free lists per size class; a power of two between 1 and
     /// <see cref="MaxFreeListShards"/>. Each thread is assigned a shard round-robin the first time it rents and
     /// pops from that shard first (stealing from the others only when it is empty); a block is always returned
     /// to the shard it came from. More shards spread contending threads over more cache lines at the cost of
-    /// a slightly longer scan when the class is nearly exhausted. Default 8.
+    /// a slightly longer scan when the class is nearly exhausted. Defaults to <see cref="DefaultFreeListShards"/>.
     /// </summary>
-    public int FreeListShards { get; set; } = 8;
+    public int FreeListShards { get; set; } = DefaultFreeListShards;
 
     /// <summary>
     /// Size classes in strictly increasing block size. The default set is 64 B, 256 B, 1 536 B, 4 KiB, 16 KiB,

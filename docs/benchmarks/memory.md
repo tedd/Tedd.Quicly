@@ -186,3 +186,18 @@ closes, on `Reset` and on `Dispose`. `stages.Packed` flush fell from 47.6 to 41.
 launches). With `ValidateLeases`, a stale or double-returned lease rejects its whole run and leaves every lease of it rented.
 Side effect: until the container closes, the member blocks are still out of the pool, so a same-class rent in that window sees a
 slightly emptier pool than before (it matters only when that class is exhausted).
+
+## Adaptive sharding & fast-path pass (2026-12-28)
+
+Measured on the same Ryzen 9 5950X (16C/32T, Windows 11 25H2, .NET 11.0.1 / 10.0.16) via 10-block paired fresh-process
+DotNetLab confirmatory runs (`79fe250` → `deb25dd`, `affinity_mode: "none"`):
+
+* **Hardware-adaptive shard count:** `SlabAllocatorOptions.DefaultFreeListShards` now scales with physical core count:
+  `Clamp(RoundUpToPowerOf2(ProcessorCount >> 1), 8, 32)` (16 shards on the 32-thread 5950X instead of 8).
+* **Single-lookup `TryRentWithPointer`, compact `_blockSizes[]`, bounds-check-free `ReturnMany`, and non-empty steal migration:**
+  removes redundant class/pointer lookups and `movsxd`/bounds checks in `ReturnMany`, and updates `t_shardSlot` on a steal
+  only when the stolen shard still holds remaining blocks.
+* **Result (`core.slab-mt-16`, 16 concurrent threads):** `17.34 µs → 10.52 µs` (**1.65× faster**, −39.0 %, `p = 4.79e-7`,
+  zero block overlap, 0 B allocated). Under the 512-peer server burst profile (`server.burst-512`), `SlabAllocator.PushSlow`
+  samples dropped **−96.45 %** (`184.2 → 6.5 samples/s`), aided by `[ThreadStatic]` batched receive-lease returns in
+  `QuiclyPeer.Poll` and coalesced member returns in `ReliableOrderedEngine`. See [server.md](server.md).

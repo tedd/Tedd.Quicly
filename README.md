@@ -62,6 +62,53 @@ Every range carries an xxHash64 trailer over its own bytes, so a corrupt range i
 object's and is re-sent on its own. That is an end-to-end check against bugs and bad hardware — QUIC's mandatory AEAD
 already covers the wire — so it is a switch: `PeerOptions.BulkChecksum`, overridable per transfer.
 
+## Performance
+
+`QuiclyServer` includes built-in L3-aware adaptive multi-threaded sharding (`CpuTopology` + `AdaptiveShardExecutor`)
+alongside a lock-free hardware-adaptive `SlabAllocator` and zero-allocation core hot paths:
+
+* **L3 cache domain confinement (`CpuTopology`):** discovers cache topology via
+  `GetLogicalProcessorInformationEx(RelationCache + RelationProcessorCore)` on Windows (sysfs fallback on Linux),
+  intersected with the process affinity mask. When the last L3 domain has enough logical threads
+  (`BitOperations.PopCount(mask) >= shardCount`), shard workers are confined to that L3 domain (preferring physical
+  cores first) to avoid Core 0 DPC stalls and cross-CCD coherence bouncing; larger shard counts spill proportionally
+  across L3 domains while avoiding Core 0.
+* **Dynamic load & contention adaptation:** `AdaptiveShardExecutor` scales active workers from work-equivalent load
+  with hysteresis (no thrashing on short dips) and relaxes affinity automatically if co-tenant contention creates
+  worker straggler skew.
+* **Dense SoA, AVX2 SIMD & batched slab returns:** dense per-shard SoA peer/deadline arrays with `Vector256<long>`
+  deadline scans, batched `[ThreadStatic]` receive-lease returns via `SlabAllocator.ReturnMany`, hardware-adaptive
+  slab shard counts (`Clamp(RoundUpToPowerOf2(ProcessorCount >> 1), 8, 32)`), and compact Tier 1 JIT codegen.
+
+Measured with 10-block paired fresh-process DotNetLab confirmatory runs (`affinity_mode: none`, AMD Ryzen 9 5950X
+16C/32T, 2× 32 MiB L3 CCDs, Windows 11 25H2, .NET 11.0.1 / 10.0.16, baseline `79fe250` → `deb25dd`):
+
+| Workload | Baseline | Current | Speedup | Thread CPU cycles | Alloc delta |
+|---|---:|---:|---:|---:|---:|
+| `server.burst-512` (512 peers, 32 shards) | 7.48 ms | **2.41 ms** | **3.11×–3.45×** | −69.6 % | 0 B |
+| `core.ordered64-e2e` (64 B ordered stream) | 141.37 µs | **63.41 µs** | **2.23×–2.61×** | −54.8 % | 0 B |
+| `server.broadcast-512` (512-peer `SendShared`) | 1.642 ms | **0.842 ms** | **1.95×** | −44.1 % | −79 B/op |
+| `server.sparse-1024` (1 024 peers, sparse active) | 0.947 ms | **0.549 ms** | **1.73×** | −42.1 % | 0 B |
+| `core.slab-mt-16` (16-thread `SlabAllocator`) | 17.34 µs | **10.52 µs** | **1.65×** | — | 0 B |
+| `server.dense-64` (64 active peers) | 0.794 ms | **0.573 ms** | **1.39×–1.49×** | −28.3 % | 0 B |
+| `core.packed64-e2e` (64 B packed datagrams) | 26.45 µs | **22.69 µs** | **1.17×** (4.41M msgs/s) | −14.0 % | 0 B |
+| `server.msquic-16` (16 peers over real MsQuic) | 485.6 µs | **431.9 µs** | **1.12×** | −10.4 % | 0 B |
+
+**L3 placement contrast (16 shards, 256 peers, `PlacementBench`):**
+
+| Placement | Median (p50) | Tail (p99) | Throughput | Notes |
+|---|---:|---:|---:|---|
+| Core 0 / `L3[0]` | 5.434 ms | 46.86 ms | 0.75M msgs/s | Core 0 DPC stalls |
+| OS unpinned | 4.835 ms | 7.51 ms | 0.85M msgs/s | Cross-CCD bouncing |
+| Last-L3 logical (`L3[1]`, `0xFFFF0000`) | 2.309 ms | 3.93 ms | 1.77M msgs/s | 2.09× vs unpinned |
+| **Adaptive default (last-L3 + hysteresis)** | **2.060 ms** | **3.28 ms** | **1.99M msgs/s** | **2.35× vs unpinned · 14.3× lower p99 vs Core 0** |
+
+At 24 shards (384 peers), proportional multi-L3 spillover (`[0xFFFF0000, 0xFFFC]`) achieves `1.607 ms` median vs
+`3.030 ms` unpinned (**1.89×**); 32 shards (512 peers) reach **4.80–4.91M msgs/s**. In `server.burst-512`, server
+work alone is ~12–16× faster (>80 % of remaining wall time is test-harness client simulation and Windows QPC).
+See [docs/benchmarks/server.md](docs/benchmarks/server.md), [docs/benchmarks/memory.md](docs/benchmarks/memory.md)
+and [docs/benchmarks/session.md](docs/benchmarks/session.md) for full methodology and measurements.
+
 ## Status
 
 Under construction; see [docs/STATUS.md](docs/STATUS.md) for what is merged, what is in progress and the test and coverage numbers. Targets `net11.0` (primary) and `net10.0`. Windows 11 / Server 2022+ (Schannel QUIC),

@@ -777,3 +777,21 @@ Across ten independent pairs of process launches on the same host, alternating b
 the median admission cost was **1,565 ns before and 51 ns after**. The paired time ratio was **0.0317**
 (95% CI 0.0282–0.0357). Each process warmed up for at least two seconds and 64 batches, then measured 2,048 sends.
 Queue drain, transport and delivery were outside this timing window.
+
+## Batched receive returns, `SendEntry.InternalFlags` & Tier 1 codegen (2026-12-28)
+
+Part of the adaptive server & core campaign (`79fe250` → `deb25dd`, Ryzen 9 5950X, Windows 11 25H2, .NET 11.0.1 / 10.0.16,
+10-block paired fresh-process DotNetLab confirmatory runs with `auto_settle` warmup; see [server.md](server.md)):
+
+* **Batched receive & coalesced send lease returns:** `QuiclyPeer.DispatchReceived` defers lease returns into a
+  `[ThreadStatic]` `BufferLease[32]` batch flushed via `SlabAllocator.ReturnMany` (with mid-batch budget guard and
+  flush on `GetStatistics`/`Dispose`); `ReliableOrderedEngine.CompleteCoalescedMembers` batches coalesced member returns.
+  In EventPipe traces, `DispatchReceived` CPU dropped **−96.72 %** (`64.1 → 2.1 samples/s`).
+* **Hot `SendEntry.InternalFlags` & `TryAllocateForPeer`:** packed `HasLease`/`HasShared` into reserved `[FieldOffset(12)]`,
+  skipping 9 cold side-table writes per `Admit` and guarding `PeerCore.ReleasePayload` (`fgCalledCount` **−88.8 %**, prolog
+  zeroing **40 B → 0 B**).
+* **Poll codegen & idle guards:** `[NoInlining]` on `QuiclyPeer.PollAt` shrank `PollShardMarked` Tier 1 x64 by **−65.7 %**
+  (`8 857 B → 3 039 B`), with `StreamTable.HasMidMessage` skipping empty mid-message scans.
+* **Results (single-threaded end-to-end, 0 B allocated):**
+  * `core.ordered64-e2e`: `141.37 µs → 63.41 µs` (**2.23×–2.61× faster**, −54.8 % thread cycles; 92.4 % of remaining CPU is `SimulatedTransport.CopySegments`).
+  * `core.packed64-e2e`: `26.45 µs → 22.69 µs` (**1.17× faster**, `p = 0.00715`, −14.0 % thread cycles — **4.41M msgs/s**).

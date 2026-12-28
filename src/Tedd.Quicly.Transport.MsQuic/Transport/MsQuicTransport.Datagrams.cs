@@ -1,3 +1,5 @@
+using System.Diagnostics.CodeAnalysis;
+using System.Runtime.CompilerServices;
 using Tedd.Quicly.Core.Transport;
 using Tedd.Quicly.Transport.MsQuic.Interop;
 
@@ -25,17 +27,42 @@ public sealed unsafe partial class MsQuicTransport
     /// </remarks>
     public TransportStatus SendDatagram(TransportSegment* segments, int count, ulong context, TransportSendFlags flags)
     {
+        if (count == 1)
+        {
+            if (segments == null) ThrowSegmentsNull();
+            int datagrams = _datagramState;
+            if (Volatile.Read(ref _state) != StateConnected || (datagrams & DatagramEnabledBit) == 0) return TransportStatus.InvalidState;
+            if (segments->Length > (uint)(datagrams & 0xFFFF)) return TransportStatus.TooLarge;
+            QUIC_SEND_FLAGS sendFlags = flags == TransportSendFlags.None ? QUIC_SEND_FLAGS.NONE : (s_datagramFlagMap[(int)flags & 63] & _supportedSendFlags);
+            int status = _connection.SendDatagramUnchecked((QUIC_BUFFER*)segments, 1u, sendFlags, (void*)context);
+            return MsQuicStatus.Succeeded(status) ? TransportStatus.Success : MapStatus(status, datagramSend: true);
+        }
+
+        return SendDatagramMulti(segments, count, context, flags);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private TransportStatus SendDatagramMulti(TransportSegment* segments, int count, ulong context, TransportSendFlags flags)
+    {
         ArgumentOutOfRangeException.ThrowIfNegative(count);
-        if (count > 0 && segments == null) throw new ArgumentNullException(nameof(segments));
+        if (count > 0 && segments == null) ThrowSegmentsNull();
         int datagrams = _datagramState;
         if (Volatile.Read(ref _state) != StateConnected || (datagrams & DatagramEnabledBit) == 0) return TransportStatus.InvalidState;
         long total = 0;
         for (int i = 0; i < count; i++) total += segments[i].Length;
         if (total > (datagrams & 0xFFFF)) return TransportStatus.TooLarge;
-        QUIC_SEND_FLAGS sendFlags = s_datagramFlagMap[(int)flags & 63] & _supportedSendFlags;
-        int status = _connection.SendDatagram((QUIC_BUFFER*)segments, (uint)count, sendFlags, (void*)context);
+        QUIC_SEND_FLAGS sendFlags = flags == TransportSendFlags.None ? QUIC_SEND_FLAGS.NONE : (s_datagramFlagMap[(int)flags & 63] & _supportedSendFlags);
+        int status = _connection.SendDatagramUnchecked((QUIC_BUFFER*)segments, (uint)count, sendFlags, (void*)context);
         return MsQuicStatus.Succeeded(status) ? TransportStatus.Success : MapStatus(status, datagramSend: true);
     }
+
+    [DoesNotReturn]
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static void ThrowSegmentsNull() => throw new ArgumentNullException("segments");
+
+    [DoesNotReturn]
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static void ThrowCountNegative(int count) => throw new ArgumentOutOfRangeException("count", count, "count must be non-negative.");
 
     /// <summary>The MsQuic send flags a datagram send with <paramref name="flags"/> uses (before the library-version mask).</summary>
     internal static QUIC_SEND_FLAGS MapDatagramFlags(TransportSendFlags flags) => s_datagramFlagMap[(int)flags & 63];

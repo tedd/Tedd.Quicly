@@ -29,8 +29,21 @@ public sealed unsafe class MsQuicRegistration : IDisposable
     /// <param name="appName">Optional name shown in MsQuic traces.</param>
     /// <param name="executionProfile">Worker thread profile; <see cref="QUIC_EXECUTION_PROFILE.LOW_LATENCY"/> is MsQuic's default.</param>
     public MsQuicRegistration(string? appName = null, QUIC_EXECUTION_PROFILE executionProfile = QUIC_EXECUTION_PROFILE.LOW_LATENCY)
+        : this(appName, executionProfile, executionConfig: null)
+    {
+    }
+
+    /// <summary>
+    /// Opens a registration, applying <paramref name="executionConfig"/> (or <see cref="MsQuicExecutionConfig.CreateAdaptive"/>
+    /// when <see cref="MsQuicApi.AutoConfigureExecution"/> is enabled) before the first <c>RegistrationOpen</c> in the process.
+    /// </summary>
+    /// <param name="appName">Optional name shown in MsQuic traces.</param>
+    /// <param name="executionProfile">Worker thread profile; <see cref="QUIC_EXECUTION_PROFILE.LOW_LATENCY"/> is MsQuic's default.</param>
+    /// <param name="executionConfig">Optional process-wide execution configuration; null uses <see cref="MsQuicApi.AutoConfigureExecution"/>.</param>
+    public MsQuicRegistration(string? appName, QUIC_EXECUTION_PROFILE executionProfile, MsQuicExecutionConfig? executionConfig)
     {
         Api = MsQuicApi.Instance;
+        Api.EnsureExecutionConfigured(executionConfig);
         byte[]? nameBytes = appName is null ? null : Encoding.UTF8.GetBytes(appName + '\0');
         fixed (byte* name = nameBytes)
         {

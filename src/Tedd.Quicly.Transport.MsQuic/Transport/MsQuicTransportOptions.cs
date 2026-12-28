@@ -94,6 +94,13 @@ public sealed class MsQuicTransportOptions
     /// <summary>Worker execution profile of a registration the connector or listener creates itself. Default LOW_LATENCY.</summary>
     public QUIC_EXECUTION_PROFILE ExecutionProfile { get; set; } = QUIC_EXECUTION_PROFILE.LOW_LATENCY;
 
+    /// <summary>
+    /// Optional process-wide MsQuic execution configuration (<c>QUIC_PARAM_GLOBAL_EXECUTION_CONFIG</c>) applied before
+    /// an owned registration opens. When <see langword="null"/> (default), <see cref="MsQuicApi.AutoConfigureExecution"/>
+    /// applies an L3-aware adaptive configuration on hosts with at least 4 physical cores.
+    /// </summary>
+    public MsQuicExecutionConfig? ExecutionConfig { get; set; }
+
     /// <summary>Application name of a registration the connector or listener creates itself.</summary>
     public string AppName { get; set; } = "quicly";
 
@@ -265,6 +272,7 @@ public sealed class MsQuicTransportOptions
         var pins = new List<byte[]>(PinnedSpkiSha256.Count);
         foreach (byte[] pin in PinnedSpkiSha256) pins.Add((byte[])pin.Clone());
         copy.PinnedSpkiSha256 = pins;
+        copy.ExecutionConfig = ExecutionConfig?.Clone();
         return copy;
     }
 

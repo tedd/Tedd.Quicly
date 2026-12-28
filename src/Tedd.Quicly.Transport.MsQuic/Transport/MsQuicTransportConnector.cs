@@ -51,7 +51,7 @@ public sealed class MsQuicTransportConnector : ITransportConnector, IDisposable
         _options.Validate(client: true);
         _policy = new ServerCertificatePolicy(_options);
         _ownsRegistration = registration is null;
-        _registration = registration ?? new MsQuicRegistration(_options.AppName, _options.ExecutionProfile);
+        _registration = registration ?? new MsQuicRegistration(_options.AppName, _options.ExecutionProfile, _options.ExecutionConfig);
         try
         {
             MsQuicSettings settings = _options.CreateClientSettings();

@@ -1,3 +1,4 @@
+using System.Diagnostics.CodeAnalysis;
 using System.Net;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
@@ -31,6 +32,7 @@ public sealed unsafe class MsQuicConnection : IDisposable
     public const ulong CallbackFailureErrorCode = 0xFFFF_FFFF;
 
     private readonly MsQuicApi _api;
+    private readonly delegate* unmanaged[Cdecl]<QUIC_HANDLE*, QUIC_BUFFER*, uint, QUIC_SEND_FLAGS, void*, int> _datagramSend;
     private QUIC_HANDLE* _handle;
     private GCHandle _gcHandle;
     private IMsQuicConnectionEvents _events;
@@ -80,6 +82,7 @@ public sealed unsafe class MsQuicConnection : IDisposable
         ArgumentNullException.ThrowIfNull(registration);
         ObjectDisposedException.ThrowIf(registration.IsClosed, registration);
         _api = registration.Api;
+        _datagramSend = _api.Table->DatagramSend;
         _events = events ?? NoOpConnectionEvents.Instance;
         _gcHandle = GCHandle.Alloc(this);
         QUIC_HANDLE* handle = null;
@@ -92,10 +95,35 @@ public sealed unsafe class MsQuicConnection : IDisposable
         _handle = handle;
     }
 
+    /// <summary>
+    /// Creates an unstarted client connection assigned to MsQuic partition <paramref name="partitionIndex"/>
+    /// (uses <c>ConnectionOpenInPartition</c> on MsQuic 2.5+, falling back to <c>ConnectionOpen</c> on 2.4).
+    /// </summary>
+    public MsQuicConnection(MsQuicRegistration registration, ushort partitionIndex, IMsQuicConnectionEvents? events = null)
+    {
+        ArgumentNullException.ThrowIfNull(registration);
+        ObjectDisposedException.ThrowIf(registration.IsClosed, registration);
+        _api = registration.Api;
+        _datagramSend = _api.Table->DatagramSend;
+        _events = events ?? NoOpConnectionEvents.Instance;
+        _gcHandle = GCHandle.Alloc(this);
+        QUIC_HANDLE* handle = null;
+        int status = _api.TryGetExtension25(out QUIC_API_TABLE_EXT_2_5* ext)
+            ? ext->ConnectionOpenInPartition(registration.Handle, partitionIndex, &NativeCallback, (void*)GCHandle.ToIntPtr(_gcHandle), &handle)
+            : _api.Table->ConnectionOpen(registration.Handle, &NativeCallback, (void*)GCHandle.ToIntPtr(_gcHandle), &handle);
+        if (MsQuicStatus.Failed(status))
+        {
+            _gcHandle.Free();
+            throw new MsQuicException(status, "ConnectionOpenInPartition");
+        }
+        _handle = handle;
+    }
+
     /// <summary>Wraps a listener-accepted connection. The callback is attached only once the app accepts it.</summary>
     internal MsQuicConnection(MsQuicApi api, QUIC_HANDLE* handle)
     {
         _api = api;
+        _datagramSend = _api.Table->DatagramSend;
         _handle = handle;
         _events = NoOpConnectionEvents.Instance;
         IsServer = true;
@@ -203,7 +231,16 @@ public sealed unsafe class MsQuicConnection : IDisposable
         QUIC_HANDLE* handle = _handle;
         if (handle == null) ThrowDisposed();
         if ((flags & ~_api.SupportedSendFlags) != 0) return MsQuicStatus.QUIC_STATUS_NOT_SUPPORTED;
-        return _api.Table->DatagramSend(handle, buffers, bufferCount, flags, clientContext);
+        return _datagramSend(handle, buffers, bufferCount, flags, clientContext);
+    }
+
+    /// <summary>Hot-path datagram send for callers that already masked <paramref name="flags"/> against <see cref="MsQuicApi.SupportedSendFlags"/>.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal int SendDatagramUnchecked(QUIC_BUFFER* buffers, uint bufferCount, QUIC_SEND_FLAGS flags, void* clientContext)
+    {
+        QUIC_HANDLE* handle = _handle;
+        if (handle == null) ThrowDisposed();
+        return _datagramSend(handle, buffers, bufferCount, flags, clientContext);
     }
 
     /// <summary>Opens a locally-initiated stream (not started). Returns the status; <paramref name="stream"/> is set on success.</summary>
@@ -365,6 +402,8 @@ public sealed unsafe class MsQuicConnection : IDisposable
     /// <inheritdoc cref="Close"/>
     public void Dispose() => Close();
 
+    [DoesNotReturn]
+    [MethodImpl(MethodImplOptions.NoInlining)]
     private void ThrowDisposed() => throw new ObjectDisposedException(nameof(MsQuicConnection));
 
     /// <summary>Records a handler exception (from this connection or one of its streams) and shuts the connection down once.</summary>

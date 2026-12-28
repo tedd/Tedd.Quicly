@@ -133,7 +133,7 @@ public sealed class MsQuicTransportListener : ITransportListener, IMsQuicListene
         _alpns = new byte[_options.Alpns.Length][];
         for (int i = 0; i < _alpns.Length; i++) _alpns[i] = Encoding.UTF8.GetBytes(_options.Alpns[i]);
         _ownsRegistration = registration is null;
-        _registration = registration ?? new MsQuicRegistration(_options.AppName, _options.ExecutionProfile);
+        _registration = registration ?? new MsQuicRegistration(_options.AppName, _options.ExecutionProfile, _options.ExecutionConfig);
         try
         {
             _current = CreateEntries(certificate);

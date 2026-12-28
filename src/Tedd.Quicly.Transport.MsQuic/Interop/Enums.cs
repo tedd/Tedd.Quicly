@@ -20,6 +20,16 @@ public enum QUIC_EXECUTION_PROFILE
     REAL_TIME = 3,
 }
 
+/// <summary>Flags for <c>QUIC_PARAM_GLOBAL_EXECUTION_CONFIG</c> (<c>QUIC_GLOBAL_EXECUTION_CONFIG_FLAG_*</c>).</summary>
+[Flags]
+public enum QUIC_GLOBAL_EXECUTION_CONFIG_FLAGS
+{
+    NONE = 0x0000,
+    NO_IDEAL_PROC = 0x0001,
+    HIGH_PRIORITY = 0x0010,
+    AFFINITIZE = 0x0020,
+}
+
 /// <summary>Server-ID load balancing mode.</summary>
 public enum QUIC_LOAD_BALANCING_MODE
 {

@@ -289,8 +289,8 @@ public sealed unsafe partial class MsQuicTransport
     /// </remarks>
     public TransportStatus SendStream(TransportStreamId id, TransportSegment* segments, int count, ulong context, TransportSendFlags flags)
     {
-        ArgumentOutOfRangeException.ThrowIfNegative(count);
-        if (count > 0 && segments == null) throw new ArgumentNullException(nameof(segments));
+        if (count < 0) ThrowCountNegative(count);
+        if (count > 0 && segments == null) ThrowSegmentsNull();
         if (Volatile.Read(ref _state) != StateConnected) return TransportStatus.InvalidState;
         StreamSlot? slot = Enter(id);
         if (slot is null) return TransportStatus.InvalidState;
@@ -317,8 +317,8 @@ public sealed unsafe partial class MsQuicTransport
             }
             bool fin = (flags & TransportSendFlags.Fin) != 0;
             if (fin) slot.SendClosed = true;
-            QUIC_SEND_FLAGS sendFlags = s_streamFlagMap[(int)flags & 63] & _supportedSendFlags;
-            int status = slot.Stream!.Send((QUIC_BUFFER*)segments, (uint)count, sendFlags, (void*)context);
+            QUIC_SEND_FLAGS sendFlags = flags == TransportSendFlags.None ? QUIC_SEND_FLAGS.NONE : (s_streamFlagMap[(int)flags & 63] & _supportedSendFlags);
+            int status = slot.Stream!.SendUnchecked((QUIC_BUFFER*)segments, (uint)count, sendFlags, (void*)context);
             if (MsQuicStatus.Succeeded(status)) return TransportStatus.Success;
             if (startedHere && status == MsQuicStatus.QUIC_STATUS_INVALID_STATE && !slot.StartReported)
             {

@@ -16,6 +16,10 @@ public sealed unsafe class MsQuicApi
     private static MsQuicApi? s_instance;
     private static bool s_attempted;
     private static int s_openStatus;
+    private readonly Lock _executionLock = new();
+    private int _executionAttempted;
+    private int _executionConfigured;
+    private MsQuicExecutionConfig? _appliedExecutionConfig;
 
     /// <summary>The raw function table (31 entries, see <see cref="QUIC_API_TABLE"/>). Never null on a constructed instance.</summary>
     public QUIC_API_TABLE* Table { get; }
@@ -50,6 +54,20 @@ public sealed unsafe class MsQuicApi
     /// caller takes responsibility by setting this to true before calling <see cref="TryGetPreviewExtension25"/>.
     /// </summary>
     public static bool AllowPreviewFeatures { get; set; }
+
+    /// <summary>
+    /// When <see langword="true"/> (default), opening the first <see cref="MsQuicRegistration"/> automatically
+    /// applies <see cref="MsQuicExecutionConfig.CreateAdaptive"/> through <c>QUIC_PARAM_GLOBAL_EXECUTION_CONFIG</c>
+    /// unless <see cref="TryConfigureExecution"/> has already been called. Unsupported platforms or tiny hosts
+    /// (&lt;4 physical cores) degrade cleanly to stock MsQuic scheduling.
+    /// </summary>
+    public static bool AutoConfigureExecution { get; set; } = true;
+
+    /// <summary>True once <see cref="TryConfigureExecution"/> has successfully applied a non-empty execution config.</summary>
+    public bool ExecutionConfigured => Volatile.Read(ref _executionConfigured) != 0;
+
+    /// <summary>The execution configuration applied to MsQuic, or <see langword="null"/> when stock defaults remain active.</summary>
+    public MsQuicExecutionConfig? AppliedExecutionConfig => Volatile.Read(ref _appliedExecutionConfig);
 
     internal MsQuicApi(QUIC_API_TABLE* table)
     {
@@ -226,6 +244,87 @@ public sealed unsafe class MsQuicApi
         fixed (T* p = &value)
         {
             return Table->SetParam(handle, param, (uint)sizeof(T), p);
+        }
+    }
+
+    /// <summary>
+    /// Applies <paramref name="config"/> via <c>QUIC_PARAM_GLOBAL_EXECUTION_CONFIG</c>. Must be called before the
+    /// first <see cref="MsQuicRegistration"/> is opened in this process; MsQuic returns <c>QUIC_STATUS_INVALID_STATE</c>
+    /// after registrations exist or <c>QUIC_STATUS_NOT_SUPPORTED</c> on builds without execution-config support.
+    /// Never throws on unsupported/late calls.
+    /// </summary>
+    public bool TryConfigureExecution(MsQuicExecutionConfig config, out int status)
+    {
+        ArgumentNullException.ThrowIfNull(config);
+        lock (_executionLock)
+        {
+            Volatile.Write(ref _executionAttempted, 1);
+            if (config.IsEmpty)
+            {
+                status = MsQuicStatus.QUIC_STATUS_SUCCESS;
+                return true;
+            }
+
+            ushort[] processors = config.Processors;
+            int count = processors.Length;
+            uint byteLength = checked((uint)(12 + count * sizeof(ushort)));
+            Span<byte> span = count <= 256 ? stackalloc byte[(int)byteLength] : new byte[byteLength];
+            fixed (byte* buf = span)
+            {
+                *(uint*)buf = (uint)config.Flags;
+                *(uint*)(buf + 4) = config.PollingIdleTimeoutUs;
+                *(uint*)(buf + 8) = (uint)count;
+                ushort* dst = (ushort*)(buf + 12);
+                for (int i = 0; i < count; i++)
+                {
+                    dst[i] = processors[i];
+                }
+
+                status = Table->SetParam(null, MsQuicParam.QUIC_PARAM_GLOBAL_EXECUTION_CONFIG, byteLength, buf);
+            }
+
+            if (MsQuicStatus.Succeeded(status))
+            {
+                Volatile.Write(ref _appliedExecutionConfig, config.Clone());
+                Volatile.Write(ref _executionConfigured, 1);
+                return true;
+            }
+
+            return false;
+        }
+    }
+
+    internal void EnsureExecutionConfigured(MsQuicExecutionConfig? explicitConfig)
+    {
+        if (explicitConfig is null && Volatile.Read(ref _executionAttempted) != 0)
+        {
+            return;
+        }
+
+        lock (_executionLock)
+        {
+            if (explicitConfig is not null)
+            {
+                if (Volatile.Read(ref _executionConfigured) == 0)
+                {
+                    TryConfigureExecution(explicitConfig, out _);
+                }
+
+                return;
+            }
+
+            if (Volatile.Read(ref _executionAttempted) == 0)
+            {
+                Volatile.Write(ref _executionAttempted, 1);
+                if (AutoConfigureExecution)
+                {
+                    MsQuicExecutionConfig adaptive = MsQuicExecutionConfig.CreateAdaptive();
+                    if (!adaptive.IsEmpty)
+                    {
+                        TryConfigureExecution(adaptive, out _);
+                    }
+                }
+            }
         }
     }
 }

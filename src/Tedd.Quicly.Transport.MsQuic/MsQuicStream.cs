@@ -1,3 +1,4 @@
+using System.Diagnostics.CodeAnalysis;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using Tedd.Quicly.Transport.MsQuic.Interop;
@@ -34,6 +35,7 @@ namespace Tedd.Quicly.Transport.MsQuic;
 public sealed unsafe class MsQuicStream : IDisposable
 {
     private readonly MsQuicApi _api;
+    private readonly delegate* unmanaged[Cdecl]<QUIC_HANDLE*, QUIC_BUFFER*, uint, QUIC_SEND_FLAGS, void*, int> _streamSend;
     private QUIC_HANDLE* _handle;
     private GCHandle _gcHandle;
     private IMsQuicStreamEvents _events;
@@ -84,6 +86,7 @@ public sealed unsafe class MsQuicStream : IDisposable
     {
         Connection = connection;
         _api = connection.Api;
+        _streamSend = _api.Table->StreamSend;
         _handle = handle;
         OpenFlags = flags;
         IsPeerStarted = peerStarted;
@@ -158,7 +161,16 @@ public sealed unsafe class MsQuicStream : IDisposable
         QUIC_HANDLE* handle = _handle;
         if (handle == null) ThrowDisposed();
         if ((flags & ~_api.SupportedSendFlags) != 0) return MsQuicStatus.QUIC_STATUS_NOT_SUPPORTED;
-        return _api.Table->StreamSend(handle, buffers, bufferCount, flags, clientContext);
+        return _streamSend(handle, buffers, bufferCount, flags, clientContext);
+    }
+
+    /// <summary>Hot-path stream send for callers that already masked <paramref name="flags"/> against <see cref="MsQuicApi.SupportedSendFlags"/>.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal int SendUnchecked(QUIC_BUFFER* buffers, uint bufferCount, QUIC_SEND_FLAGS flags, void* clientContext)
+    {
+        QUIC_HANDLE* handle = _handle;
+        if (handle == null) ThrowDisposed();
+        return _streamSend(handle, buffers, bufferCount, flags, clientContext);
     }
 
     /// <summary>
@@ -238,6 +250,8 @@ public sealed unsafe class MsQuicStream : IDisposable
     /// <inheritdoc cref="Close"/>
     public void Dispose() => Close();
 
+    [DoesNotReturn]
+    [MethodImpl(MethodImplOptions.NoInlining)]
     private void ThrowDisposed() => throw new ObjectDisposedException(nameof(MsQuicStream));
 
     /// <summary>The native callback, so tests can dispatch synthetic events through the full callback path.</summary>

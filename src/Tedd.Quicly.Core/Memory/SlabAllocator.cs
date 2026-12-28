@@ -278,7 +278,7 @@ public sealed unsafe class SlabAllocator : IDisposable
         return true;
     }
 
-    /// <summary>Slow path: retry the own shard with back-off, then steal from other shards in order (migrating the thread's shard hint when stealing after exhaustion).</summary>
+    /// <summary>Slow path: retry the own shard with back-off, then steal from other shards in order (migrating the thread's shard hint when stealing from a shard that still has blocks).</summary>
     [MethodImpl(MethodImplOptions.NoInlining)]
     private bool TryRentSlow(ref SizeClass c, int ci, int start, out BufferLease lease, out byte* pointer)
     {
@@ -288,9 +288,9 @@ public sealed unsafe class SlabAllocator : IDisposable
         {
             int s = (start + n) & mask;
             ShardHeader* shard = c.Shards + (nuint)(uint)s;
-            if (TryPop(shard, blocks, out int index))
+            if (TryPop(shard, blocks, out int index, out bool hasMore))
             {
-                if (n != 0)
+                if (n != 0 && hasMore)
                 {
                     t_shardSlot = s == 0 ? (mask + 1) : s;
                 }
@@ -303,7 +303,7 @@ public sealed unsafe class SlabAllocator : IDisposable
         return RentExhausted(c.Header, out lease);
     }
 
-    private static bool TryPop(ShardHeader* shard, BlockMeta* blocks, out int index)
+    private static bool TryPop(ShardHeader* shard, BlockMeta* blocks, out int index, out bool hasMore)
     {
         long head = Volatile.Read(ref shard->Head);
         int backoff = 1;
@@ -311,13 +311,19 @@ public sealed unsafe class SlabAllocator : IDisposable
         {
             index = (int)head;
             if (index < 0)
+            {
+                hasMore = false;
                 return false;
+            }
 
             int next = blocks[(nuint)(uint)index].Next;
             long newHead = (long)((((ulong)head + TagIncrement) & TagMask) | (uint)next);
             long seen = Interlocked.CompareExchange(ref shard->Head, newHead, head);
             if (seen == head)
+            {
+                hasMore = next >= 0;
                 return true;
+            }
             head = seen;
             Backoff(ref backoff);
         }

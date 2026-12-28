@@ -84,11 +84,14 @@ public class SlabAllocatorOptionsTests
     }
 
     [Fact]
-    public void Default_Shard_Count_Is_Eight()
+    public void Default_Shard_Count_Matches_Hardware_Adaptive_Default()
     {
-        Assert.Equal(8, new SlabAllocatorOptions().FreeListShards);
+        int expected = SlabAllocatorOptions.DefaultFreeListShards;
+        Assert.InRange(expected, 8, 32);
+        Assert.Equal(0, expected & (expected - 1));
+        Assert.Equal(expected, new SlabAllocatorOptions().FreeListShards);
         using var allocator = new SlabAllocator();
-        Assert.Equal(8, allocator.ShardCount);
+        Assert.Equal(expected, allocator.ShardCount);
     }
 
     [Fact]

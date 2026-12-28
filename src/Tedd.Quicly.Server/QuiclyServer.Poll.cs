@@ -107,7 +107,7 @@ public sealed partial class QuiclyServer
                 DrainPendingFinalizations();
             }
 
-            long now = _clock.NowMicros;
+            long now = _cachedClock is not null ? _cachedClock.Refresh() : _clock.NowMicros;
             int budget = maxItems;
             int dispatched;
             if (_adaptive is { Mode: ShardExecutionMode.AdaptiveTickDriven } tickExec && _shardCount > 1)
@@ -198,7 +198,7 @@ public sealed partial class QuiclyServer
             ActivatePending();
         }
 
-        long now = _clock.NowMicros;
+        long now = _cachedClock is not null ? _cachedClock.Refresh() : _clock.NowMicros;
         if (_adaptive is { Mode: ShardExecutionMode.AdaptiveTickDriven } tickExec && _shardCount > 1)
         {
             int admitted = _admittedSet.Count;

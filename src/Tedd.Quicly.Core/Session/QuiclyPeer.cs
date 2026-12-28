@@ -54,6 +54,8 @@ public sealed unsafe partial class QuiclyPeer : IDisposable
     private byte[] _resumeToken;
     private readonly Sink _sink;
     private readonly IClock _clock;
+    private readonly bool _useCoarseReceiveClock;
+    private readonly bool _exactControlClock;
     private readonly long _admissionTimeoutMicros;
     private readonly long _heartbeatMicros;
     private readonly long _streamIdleMicros;
@@ -94,6 +96,8 @@ public sealed unsafe partial class QuiclyPeer : IDisposable
         _authToken = authToken.ToArray();
         _resumeToken = options.SessionToken.ToArray();
         _clock = options.Clock;
+        _useCoarseReceiveClock = !options.ExactReceiveTimestamps && ReferenceEquals(_clock, MonotonicClock.Instance);
+        _exactControlClock = ReferenceEquals(_clock, CoarseMonotonicClock.Instance);
         _admissionTimeoutMicros = PeerOptions.ToMicros(options.AdmissionTimeout);
         _heartbeatMicros = PeerOptions.ToMicros(options.HeartbeatTimeout);
         _streamIdleMicros = PeerOptions.ToMicros(options.StreamIdleTimeout);
@@ -427,13 +431,21 @@ public sealed unsafe partial class QuiclyPeer : IDisposable
         return true;
     }
 
+    /// <summary>Clock stamp for non-control data-plane receive callbacks (coarse when backed by <see cref="MonotonicClock"/>).</summary>
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
+    private long ReceiveNowMicros() => _useCoarseReceiveClock ? CoarseMonotonicClock.Instance.NowMicros : _clock.NowMicros;
+
+    /// <summary>Microsecond-exact clock stamp for control Ping/Pong RTT and clock-offset calculations.</summary>
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
+    private long ExactControlNowMicros() => (_useCoarseReceiveClock || _exactControlClock) ? MonotonicClock.Instance.NowMicros : _clock.NowMicros;
+
     /// <summary>
     /// The remote peer's clock now, as microseconds since the remote's connection start (the time base of its Ping/Pong
     /// timestamps, PROTOCOL.md §4.6): local connection-relative time plus the published offset. Advisory (peer supplied);
     /// equals the local connection-relative time before the first Pong. Game thread.
     /// </summary>
     /// <returns>The estimate in microseconds.</returns>
-    public long EstimatedRemoteMicros() => _clock.NowMicros - _core.ConnectionStartMicros + _ping.PublishedOffset;
+    public long EstimatedRemoteMicros() => ExactControlNowMicros() - _core.ConnectionStartMicros + _ping.PublishedOffset;
 
     /// <summary>
     /// Time until the next time-driven work (ping, timeout, retry, linger) as of the last <see cref="Poll"/> or

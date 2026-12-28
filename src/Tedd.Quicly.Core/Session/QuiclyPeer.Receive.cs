@@ -128,28 +128,30 @@ public sealed unsafe partial class QuiclyPeer
             return;
         }
 
-        long now = _clock.NowMicros;
         PeerCounters counters = _core.Counters;
         counters.DatagramsReceived++;
         counters.DatagramBytesReceived += datagram.Length;
         ParseStatus status = DatagramFraming.TryParse(datagram, _core.Table, _core.SessionMaxMessageSize, out MessageHeader header, out int offset);
+        long now;
         bool accepted;
         switch (status)
         {
             case ParseStatus.Ok:
+                now = ReceiveNowMicros();
                 accepted = DeliverDatagram(in header, datagram.Slice(offset), now);
                 break;
             case ParseStatus.ControlChannel:
+                now = ExactControlNowMicros();
                 accepted = HandleControlDatagram(datagram, now);
                 break;
             case ParseStatus.ContainerChannel:
+                now = ReceiveNowMicros();
                 accepted = HandleContainer(datagram, now);
                 break;
             default:
                 counters.MalformedDatagrams++;
                 _core.CountDatagramDropped(header.Channel);
-                accepted = false;
-                break;
+                return;
         }
 
         if (accepted)
@@ -404,7 +406,6 @@ public sealed unsafe partial class QuiclyPeer
     private ReceiveResult HandleStreamReceived(TransportStreamId id, ReadOnlySpan<TransportSegment> segments, bool fin)
     {
         int total = TotalLength(segments);
-        long now = _clock.NowMicros;
         _core.Counters.StreamBytesReceived += total;
         if (_ignoreIncoming)
         {
@@ -427,15 +428,21 @@ public sealed unsafe partial class QuiclyPeer
         switch (record.Tag)
         {
             case StreamTag.Control:
+            {
                 // Data on a live control or engine stream is accepted traffic; data on a discarded or reset stream is not
                 // (PROTOCOL.md §7: the heartbeat must not be satisfied by what we throw away).
+                long now = ExactControlNowMicros();
                 Volatile.Write(ref _lastReceiveMicros, now);
                 ReceiveControl(ref record, segments, fin, now);
                 return ReceiveResult.Consumed(total);
+            }
             case StreamTag.Preamble:
             case StreamTag.Engine:
+            {
+                long now = ReceiveNowMicros();
                 Volatile.Write(ref _lastReceiveMicros, now);
                 return ReceiveEngineStream(ref record, id, segments, total, fin, now);
+            }
             default:
                 return ReceiveResult.Consumed(total);
         }

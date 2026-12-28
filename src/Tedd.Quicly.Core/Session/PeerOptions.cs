@@ -17,6 +17,15 @@ public sealed class PeerOptions
     public IClock Clock { get; set; } = MonotonicClock.Instance;
 
     /// <summary>
+    /// When <see langword="false"/> (the default) and <see cref="Clock"/> is <see cref="MonotonicClock.Instance"/>,
+    /// non-control receive callbacks stamp data-plane packets with <see cref="CoarseMonotonicClock.Instance"/>
+    /// (~3.5 ns/call instead of ~30 ns QPC, epoch-locked and guaranteed &lt;= <see cref="MonotonicClock.Instance"/>),
+    /// while control Ping/Pong RTT and clock sync remain microsecond-exact. Set <see langword="true"/> to query
+    /// <see cref="MonotonicClock.Instance"/> on every individual datagram and stream receive callback.
+    /// </summary>
+    public bool ExactReceiveTimestamps { get; set; }
+
+    /// <summary>
     /// Shared buffer pool for payload leases (not owned: the peer never disposes it). When <see langword="null"/> the peer
     /// creates a private allocator from <see cref="AllocatorOptions"/> and disposes it with the peer.
     /// </summary>

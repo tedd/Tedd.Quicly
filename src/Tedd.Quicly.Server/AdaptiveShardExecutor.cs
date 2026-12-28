@@ -44,6 +44,7 @@ internal sealed class AdaptiveShardExecutor : IDisposable
     private long _waveNow;
     private uint _waveTick;
     private int _waveActiveWorkerCount; // number of background workers participating (0.._workers.Length)
+    private bool _waveMeasureTiming;
     private PeerSet? _waveSendSet;
     private bool _waveSendUseDense;
     private SendHeader _waveSendHeader;
@@ -384,7 +385,11 @@ internal sealed class AdaptiveShardExecutor : IDisposable
         PeerSet? sharedRejected = null)
     {
         EnsureTickWorkersSpawned(workerCount - 1);
-        long waveStart = Stopwatch.GetTimestamp();
+        long gen = _waveGen + 1;
+        bool adaptContention = _options.AdaptAffinityToContention && _options.ConfineToLastL3 && !_topology.IsFallback;
+        bool measureTiming = adaptContention && _currentPlacement.ConfinedToSingleL3 && !_contentionRelaxed
+            && (_contentionStreak > 0 || (gen & 3) == 0);
+        long waveStart = measureTiming ? Stopwatch.GetTimestamp() : 0;
 
         // Partition logical shards contiguously across workerCount workers (worker 0 = Coordinator thread).
         int totalShards = _logicalShards;
@@ -405,7 +410,7 @@ internal sealed class AdaptiveShardExecutor : IDisposable
         }
 
         _waveActiveWorkerCount = bgWorkers;
-        long gen = _waveGen + 1;
+        _waveMeasureTiming = measureTiming;
         Volatile.Write(ref _waveGen, gen);
 
         // Dekker fence: matches each sleeping worker's store(Sleeping=1) + MemoryBarrier + load(_waveGen).
@@ -426,7 +431,7 @@ internal sealed class AdaptiveShardExecutor : IDisposable
         int localRejected = 0;
         long maxWorkerTicks = 0;
         long minWorkerTicks = long.MaxValue;
-        long coordWorkStart = Stopwatch.GetTimestamp();
+        long coordWorkStart = measureTiming ? Stopwatch.GetTimestamp() : 0;
         try
         {
             switch (_waveKind)
@@ -459,14 +464,17 @@ internal sealed class AdaptiveShardExecutor : IDisposable
             fault = ex;
         }
 
-        long coordTicks = Stopwatch.GetTimestamp() - coordWorkStart;
-        if (coordTicks > maxWorkerTicks)
+        if (measureTiming)
         {
-            maxWorkerTicks = coordTicks;
-        }
-        if (coordTicks < minWorkerTicks)
-        {
-            minWorkerTicks = coordTicks;
+            long coordTicks = Stopwatch.GetTimestamp() - coordWorkStart;
+            if (coordTicks > maxWorkerTicks)
+            {
+                maxWorkerTicks = coordTicks;
+            }
+            if (coordTicks < minWorkerTicks)
+            {
+                minWorkerTicks = coordTicks;
+            }
         }
 
         // Join all background workers on their isolated DoneGen lines (zero atomic RMW contention).
@@ -492,14 +500,17 @@ internal sealed class AdaptiveShardExecutor : IDisposable
                 fault = w.Fault;
             }
 
-            long wt = w.LastWorkTicks;
-            if (wt > maxWorkerTicks)
+            if (measureTiming)
             {
-                maxWorkerTicks = wt;
-            }
-            if (wt < minWorkerTicks)
-            {
-                minWorkerTicks = wt;
+                long wt = w.LastWorkTicks;
+                if (wt > maxWorkerTicks)
+                {
+                    maxWorkerTicks = wt;
+                }
+                if (wt < minWorkerTicks)
+                {
+                    minWorkerTicks = wt;
+                }
             }
 
             if (_waveKind == WavePoll)
@@ -522,14 +533,18 @@ internal sealed class AdaptiveShardExecutor : IDisposable
             }
         }
 
-        long waveTicks = Stopwatch.GetTimestamp() - waveStart;
-        long waveMicros = (waveTicks * 1_000_000L) / Stopwatch.Frequency;
-        _lastWaveMicros = waveMicros;
         _parallelWaves++;
 
-        if (_options.AdaptAffinityToContention && _options.ConfineToLastL3 && !_topology.IsFallback)
+        if (measureTiming)
         {
+            long waveTicks = Stopwatch.GetTimestamp() - waveStart;
+            long waveMicros = (waveTicks * 1_000_000L) / Stopwatch.Frequency;
+            _lastWaveMicros = waveMicros;
             UpdateContentionAdaptation(waveTicks, minWorkerTicks, maxWorkerTicks, waveMicros, workerCount);
+        }
+        else if (adaptContention && _contentionRelaxed)
+        {
+            UpdateContentionAdaptation(0, 0, 0, 0, workerCount);
         }
 
         totalDispatched = localDispatched;
@@ -659,7 +674,8 @@ internal sealed class AdaptiveShardExecutor : IDisposable
 
             ApplyAffinityIfChanged(w);
 
-            long workStart = Stopwatch.GetTimestamp();
+            bool measure = _waveMeasureTiming;
+            long workStart = measure ? Stopwatch.GetTimestamp() : 0;
             try
             {
                 int start = w.StartShard;
@@ -694,7 +710,10 @@ internal sealed class AdaptiveShardExecutor : IDisposable
                 w.Fault = ex;
             }
 
-            w.LastWorkTicks = Stopwatch.GetTimestamp() - workStart;
+            if (measure)
+            {
+                w.LastWorkTicks = Stopwatch.GetTimestamp() - workStart;
+            }
             Volatile.Write(ref w.DoneGen, currentGen);
         }
     }

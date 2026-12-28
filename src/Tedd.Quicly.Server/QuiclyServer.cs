@@ -62,6 +62,7 @@ public sealed partial class QuiclyServer : IAsyncDisposable
     private readonly ChannelTable _table;
     private readonly PeerOptions _peerOptions;
     private readonly IClock _clock;
+    private readonly CachedClock? _cachedClock;
     private readonly SlabAllocator _allocator;
     private readonly bool _ownsAllocator;
     private readonly SharedLeaseTable _sharedLeases;
@@ -115,6 +116,7 @@ public sealed partial class QuiclyServer : IAsyncDisposable
         _table = options.Channels!;
         PeerOptions template = options.PeerOptions;
         _clock = template.Clock ?? throw new ArgumentException("PeerOptions.Clock is required.", nameof(options));
+        _cachedClock = _clock as CachedClock;
         Sizing = ServerSizing.Compute(options, out SlabAllocatorOptions? poolOptions);
         ServerAdmissionOptions admission = options.Admission;
         _maxPeers = options.MaxPeers;

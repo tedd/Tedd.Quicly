@@ -425,6 +425,7 @@ internal sealed class AdaptiveShardExecutor : IDisposable
         int localAdmitted = 0;
         int localRejected = 0;
         long maxWorkerTicks = 0;
+        long minWorkerTicks = long.MaxValue;
         long coordWorkStart = Stopwatch.GetTimestamp();
         try
         {
@@ -463,6 +464,10 @@ internal sealed class AdaptiveShardExecutor : IDisposable
         {
             maxWorkerTicks = coordTicks;
         }
+        if (coordTicks < minWorkerTicks)
+        {
+            minWorkerTicks = coordTicks;
+        }
 
         // Join all background workers on their isolated DoneGen lines (zero atomic RMW contention).
         for (int i = 0; i < bgWorkers; i++)
@@ -487,9 +492,14 @@ internal sealed class AdaptiveShardExecutor : IDisposable
                 fault = w.Fault;
             }
 
-            if (w.LastWorkTicks > maxWorkerTicks)
+            long wt = w.LastWorkTicks;
+            if (wt > maxWorkerTicks)
             {
-                maxWorkerTicks = w.LastWorkTicks;
+                maxWorkerTicks = wt;
+            }
+            if (wt < minWorkerTicks)
+            {
+                minWorkerTicks = wt;
             }
 
             if (_waveKind == WavePoll)
@@ -519,7 +529,7 @@ internal sealed class AdaptiveShardExecutor : IDisposable
 
         if (_options.AdaptAffinityToContention && _options.ConfineToLastL3 && !_topology.IsFallback)
         {
-            UpdateContentionAdaptation(waveTicks, maxWorkerTicks, waveMicros, workerCount);
+            UpdateContentionAdaptation(waveTicks, minWorkerTicks, maxWorkerTicks, waveMicros, workerCount);
         }
 
         totalDispatched = localDispatched;
@@ -532,7 +542,7 @@ internal sealed class AdaptiveShardExecutor : IDisposable
         }
     }
 
-    private void UpdateContentionAdaptation(long waveTicks, long maxWorkerTicks, long waveMicros, int workerCount)
+    private void UpdateContentionAdaptation(long waveTicks, long minWorkerTicks, long maxWorkerTicks, long waveMicros, int workerCount)
     {
         if (_contentionRelaxed)
         {
@@ -553,8 +563,12 @@ internal sealed class AdaptiveShardExecutor : IDisposable
         }
 
         // Detect external co-tenant preemption/starvation on the confined L3 domain:
-        // wall-clock wave time far exceeds the slowest worker's actual active execution time.
-        if (waveMicros >= 250 && maxWorkerTicks > 0 && waveTicks > maxWorkerTicks * 3)
+        // either wakeup skew (wall-clock wave far exceeds slowest worker work) or mid-wave OS preemption
+        // straggler skew (slowest confined worker takes >= 3x longer than fastest worker).
+        bool skewed = waveMicros >= 200
+            && maxWorkerTicks > 0
+            && (waveTicks > maxWorkerTicks * 2 || (minWorkerTicks > 0 && maxWorkerTicks > minWorkerTicks * 3));
+        if (skewed)
         {
             if (++_contentionStreak >= ContentionTriggerWaves)
             {

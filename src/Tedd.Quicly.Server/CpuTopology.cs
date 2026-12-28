@@ -289,47 +289,95 @@ public sealed unsafe partial class CpuTopology
             }
         }
 
-        // 4. Multi-L3 spillover: distribute shards across L3 domains starting from primary, then remaining domains in descending order.
+        // 4. Multi-L3 spillover: distribute shards across the minimum set of L3 domains that fits shardCount,
+        // balanced proportionally by each domain's capacity so no CCD becomes a wave-barrier straggler (e.g., 24 shards
+        // on dual-16T CCDs place 12 on L3[1] + 12 on L3[0] excluding Core 0, rather than 16 + 8).
         if (allowCrossL3Spillover && _l3Domains.Length > 1)
         {
             int[] domainOrder = BuildSpilloverOrder(primaryIndex);
-            int assigned = 0;
-            int domainsUsed = 0;
-            for (int oi = 0; oi < domainOrder.Length && assigned < shardCount; oi++)
+            int domainsNeeded = 0;
+            int totalCapacity = 0;
+            int[] domainCaps = new int[domainOrder.Length];
+            for (int oi = 0; oi < domainOrder.Length; oi++)
             {
                 L3Domain d = _l3Domains[domainOrder[oi]];
-                int remaining = shardCount - assigned;
-                ulong domainMask = ExcludeCore0IfPossible(d.Group, d.LogicalMask, d.LogicalMask, remaining);
-                int capacity = BitOperations.PopCount(domainMask);
-                if (capacity == 0)
+                int cap = d.LogicalThreadCount;
+                domainCaps[oi] = cap;
+                if (cap > 0)
                 {
-                    continue;
-                }
-
-                // On the final domain needed, still prefer physical cores if they cover all remaining shards.
-                int take = oi == domainOrder.Length - 1 ? remaining : Math.Min(remaining, capacity);
-                ulong chosenMask = domainMask;
-                if (preferPhysicalCores && take <= d.PhysicalCoreCount)
-                {
-                    ulong phys = ExcludeCore0IfPossible(d.Group, d.PhysicalMask, d.LogicalMask, take);
-                    if (BitOperations.PopCount(phys) >= take)
+                    domainsNeeded++;
+                    totalCapacity += cap;
+                    if (totalCapacity >= shardCount)
                     {
-                        chosenMask = phys;
+                        break;
                     }
                 }
-
-                ProcessorMask pm = new(d.Group, chosenMask);
-                for (int k = 0; k < take; k++)
-                {
-                    masks[assigned++] = pm;
-                }
-
-                domainsUsed++;
             }
 
-            if (assigned == shardCount)
+            if (domainsNeeded > 0 && totalCapacity > 0)
             {
-                return new ShardPlacement(masks, ConfinedToSingleL3: domainsUsed == 1, PrimaryL3Index: primaryIndex, SpilledAcrossL3: domainsUsed > 1, UsingPhysicalCoresOnly: false);
+                int assigned = 0;
+                int domainsUsed = 0;
+                int remainingShards = shardCount;
+                int remainingCap = totalCapacity;
+                for (int oi = 0; oi < domainsNeeded && remainingShards > 0; oi++)
+                {
+                    L3Domain d = _l3Domains[domainOrder[oi]];
+                    int cap = domainCaps[oi];
+                    if (cap <= 0)
+                    {
+                        continue;
+                    }
+
+                    int take;
+                    if (oi == domainsNeeded - 1 || remainingCap <= cap)
+                    {
+                        take = remainingShards;
+                    }
+                    else
+                    {
+                        // Proportional share (rounded up for the primary/higher-indexed L3 domain, capped to domain capacity).
+                        take = (int)(((long)remainingShards * cap + remainingCap - 1) / remainingCap);
+                        if (take > cap)
+                        {
+                            take = cap;
+                        }
+                        if (take < 1)
+                        {
+                            take = 1;
+                        }
+                        int otherCap = remainingCap - cap;
+                        if (remainingShards - take > otherCap && otherCap > 0)
+                        {
+                            take = remainingShards - otherCap;
+                        }
+                    }
+
+                    ulong chosenMask = ExcludeCore0IfPossible(d.Group, d.LogicalMask, d.LogicalMask, take);
+                    if (preferPhysicalCores && take <= d.PhysicalCoreCount)
+                    {
+                        ulong phys = ExcludeCore0IfPossible(d.Group, d.PhysicalMask, d.LogicalMask, take);
+                        if (BitOperations.PopCount(phys) >= take)
+                        {
+                            chosenMask = phys;
+                        }
+                    }
+
+                    ProcessorMask pm = new(d.Group, chosenMask);
+                    for (int k = 0; k < take; k++)
+                    {
+                        masks[assigned++] = pm;
+                    }
+
+                    remainingShards -= take;
+                    remainingCap -= cap;
+                    domainsUsed++;
+                }
+
+                if (assigned == shardCount)
+                {
+                    return new ShardPlacement(masks, ConfinedToSingleL3: domainsUsed == 1, PrimaryL3Index: primaryIndex, SpilledAcrossL3: domainsUsed > 1, UsingPhysicalCoresOnly: false);
+                }
             }
         }
 

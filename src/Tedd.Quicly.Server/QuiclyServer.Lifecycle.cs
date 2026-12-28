@@ -64,6 +64,7 @@ public sealed partial class QuiclyServer
 
             _listener.Start(_preHandshake, _accept);
             Volatile.Write(ref _state, StateRunning);
+            _adaptive?.StartIfAutonomous();
         }
         catch
         {
@@ -156,6 +157,12 @@ public sealed partial class QuiclyServer
         ExceptionDispatchInfo? failure = null;
         try
         {
+            if (_adaptive is { Mode: ShardExecutionMode.AdaptiveAutonomous } autonomous)
+            {
+                autonomous.Stop();
+                StopSharding();
+            }
+
             BeginShutdown();
             long started = Stopwatch.GetTimestamp();
             while (!IsShutdownComplete && !cancellationToken.IsCancellationRequested && Stopwatch.GetElapsedTime(started) < _shutdownTimeout)
@@ -193,6 +200,7 @@ public sealed partial class QuiclyServer
         KeepFirst(ref failure, Capture(ForceCloseAll));
         KeepFirst(ref failure, Capture(EndRemainingSessions));
         KeepFirst(ref failure, await CaptureAsync(StopSideServicesAsync).ConfigureAwait(false));
+        _adaptive?.Stop();
         RaiseQueuedEvents();
         Volatile.Write(ref _state, StateStopped);
         failure?.Throw();
@@ -230,6 +238,7 @@ public sealed partial class QuiclyServer
             // can add another. Every step runs even when another fails, and the side services are stopped here as well in
             // case StopAsync did not get to them.
             Exception? listenerFailure = Capture(_listener.Dispose);
+            _adaptive?.Dispose();
             Exception? closeFailure = Capture(ForceCloseAll);
             Exception? sessionFailure = Capture(EndRemainingSessions);
             Exception? sideFailure = await CaptureAsync(StopSideServicesAsync).ConfigureAwait(false);

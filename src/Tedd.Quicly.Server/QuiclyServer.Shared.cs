@@ -64,29 +64,36 @@ public sealed partial class QuiclyServer
         int rejected = 0;
         try
         {
-            foreach (int slot in set)
+            if (_adaptive is { Mode: ShardExecutionMode.AdaptiveTickDriven } tickExec && _shardCount > 1)
             {
-                QuiclyPeer? peer = _slots[slot].Peer;
-                if (peer is null || peer.IsDisposed)
+                tickExec.RunSendSharedWave(set, in header, in lease, length, in options, _sharedAdmitted, _sharedRejected, out admitted, out rejected);
+            }
+            else
+            {
+                foreach (int slot in set)
                 {
-                    _sharedRejected.AddCore(slot);
-                    _sharedStatus[slot] = (byte)SendStatus.NotConnected;
-                    rejected++;
-                    continue;
-                }
+                    QuiclyPeer? peer = _slots[slot].Peer;
+                    if (peer is null || peer.IsDisposed)
+                    {
+                        _sharedRejected.AddCore(slot);
+                        _sharedStatus[slot] = (byte)SendStatus.NotConnected;
+                        rejected++;
+                        continue;
+                    }
 
-                SendResult result = peer.SendShared(in header, _sharedLeases, in lease, length, options);
-                if (result.IsAdmitted)
-                {
-                    _sharedAdmitted.AddCore(slot);
-                    _sharedStatus[slot] = (byte)SendStatus.Admitted;
-                    admitted++;
-                }
-                else
-                {
-                    _sharedRejected.AddCore(slot);
-                    _sharedStatus[slot] = (byte)result.Status;
-                    rejected++;
+                    SendResult result = peer.SendShared(in header, _sharedLeases, in lease, length, options);
+                    if (result.IsAdmitted)
+                    {
+                        _sharedAdmitted.AddCore(slot);
+                        _sharedStatus[slot] = (byte)SendStatus.Admitted;
+                        admitted++;
+                    }
+                    else
+                    {
+                        _sharedRejected.AddCore(slot);
+                        _sharedStatus[slot] = (byte)result.Status;
+                        rejected++;
+                    }
                 }
             }
         }
@@ -100,6 +107,118 @@ public sealed partial class QuiclyServer
         }
 
         return new SharedSendResult(admitted, rejected, _sharedAdmitted, _sharedRejected, _sharedStatus);
+    }
+
+    internal void SendSharedShardRangeInline(
+        int startShard,
+        int endShard,
+        PeerSet set,
+        in SendHeader header,
+        in SharedLease lease,
+        int length,
+        in SendOptions options,
+        PeerSet admittedSet,
+        PeerSet rejectedSet,
+        out int admitted,
+        out int rejected)
+    {
+        admitted = 0;
+        rejected = 0;
+        int[] peerShard = _peerShard;
+        PeerSlot[] slots = _slots;
+        byte[] sharedStatus = _sharedStatus;
+        SharedLeaseTable sharedLeases = _sharedLeases;
+        bool allShards = startShard == 0 && endShard >= _shardCount;
+
+        foreach (int slot in set)
+        {
+            if (!allShards)
+            {
+                int shard = Volatile.Read(ref peerShard[slot]);
+                if (shard < startShard || shard >= endShard)
+                {
+                    continue;
+                }
+            }
+
+            QuiclyPeer? peer = slots[slot].Peer;
+            if (peer is null || peer.IsDisposed)
+            {
+                rejectedSet.AddCore(slot);
+                sharedStatus[slot] = (byte)SendStatus.NotConnected;
+                rejected++;
+                continue;
+            }
+
+            SendResult result = peer.SendShared(in header, sharedLeases, in lease, length, options);
+            if (result.IsAdmitted)
+            {
+                admittedSet.AddCore(slot);
+                sharedStatus[slot] = (byte)SendStatus.Admitted;
+                admitted++;
+            }
+            else
+            {
+                rejectedSet.AddCore(slot);
+                sharedStatus[slot] = (byte)result.Status;
+                rejected++;
+            }
+        }
+    }
+
+    internal void SendSharedShardRangeWorker(
+        int startShard,
+        int endShard,
+        PeerSet set,
+        in SendHeader header,
+        in SharedLease lease,
+        int length,
+        in SendOptions options,
+        ulong[] localAdmittedBits,
+        ulong[] localRejectedBits,
+        out int admitted,
+        out int rejected)
+    {
+        Array.Clear(localAdmittedBits);
+        Array.Clear(localRejectedBits);
+        admitted = 0;
+        rejected = 0;
+        int[] peerShard = _peerShard;
+        PeerSlot[] slots = _slots;
+        byte[] sharedStatus = _sharedStatus;
+        SharedLeaseTable sharedLeases = _sharedLeases;
+
+        foreach (int slot in set)
+        {
+            int shard = Volatile.Read(ref peerShard[slot]);
+            if (shard < startShard || shard >= endShard)
+            {
+                continue;
+            }
+
+            QuiclyPeer? peer = slots[slot].Peer;
+            if (peer is null || peer.IsDisposed)
+            {
+                localRejectedBits[slot >> 6] |= 1UL << (slot & 63);
+                sharedStatus[slot] = (byte)SendStatus.NotConnected;
+                rejected++;
+                continue;
+            }
+
+            SendResult result = peer.SendShared(in header, sharedLeases, in lease, length, options);
+            if (result.IsAdmitted)
+            {
+                localAdmittedBits[slot >> 6] |= 1UL << (slot & 63);
+                sharedStatus[slot] = (byte)SendStatus.Admitted;
+                admitted++;
+            }
+            else
+            {
+                localRejectedBits[slot >> 6] |= 1UL << (slot & 63);
+                sharedStatus[slot] = (byte)result.Status;
+                rejected++;
+            }
+        }
     }
 
     /// <summary>

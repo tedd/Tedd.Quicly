@@ -29,10 +29,10 @@ public sealed partial class QuiclyServer
     internal Func<QuiclyPeer, int, int>? PollOverride { get; set; }
 
     /// <summary>Peers <see cref="FlushAll"/> really flushed (the others its gate proved idle); for tests and measurements.</summary>
-    internal long PeersFlushed => _peersFlushed;
+    internal long PeersFlushed => TotalPeersFlushed();
 
     /// <summary>Peers whose completions <see cref="FlushAll"/> drained without a Flush first; for tests and measurements.</summary>
-    internal long PeersDrained => _peersDrained;
+    internal long PeersDrained => TotalPeersDrained();
 
     /// <summary>
     /// Clock micros (<see cref="PeerOptions.Clock"/>) of the earliest deadline <see cref="PollAll"/> has to serve: the
@@ -103,10 +103,31 @@ public sealed partial class QuiclyServer
 
             long now = _clock.NowMicros;
             int budget = maxItems;
-            int dispatched = _shardCount > 1 ? PollShardMarked(0, now, ref budget) : PollMarked(now, ref budget);
-            if (now >= _earliestDeadline)
+            int dispatched;
+            if (_adaptive is { Mode: ShardExecutionMode.AdaptiveTickDriven } tickExec && _shardCount > 1)
             {
-                dispatched += PollDue(now, ref budget);
+                if (budget == int.MaxValue)
+                {
+                    int activeEstimate = EstimateActivePollPeers(now);
+                    dispatched = tickExec.RunPollWave(now, activeEstimate);
+                }
+                else
+                {
+                    dispatched = PollShardZeroCore(now, ref budget);
+                    for (int s = 1; s < _shardCount && budget > 0; s++)
+                    {
+                        dispatched += PollNonZeroShardAt(s, now, ref budget, checkAutoFlush: false);
+                    }
+                }
+
+                if (Volatile.Read(ref _pendingFinalizeCount) != 0)
+                {
+                    DrainPendingFinalizations();
+                }
+            }
+            else
+            {
+                dispatched = PollShardZeroCore(now, ref budget);
             }
 
             if (now >= _sessions.EarliestExpiry)
@@ -170,6 +191,29 @@ public sealed partial class QuiclyServer
             ActivatePending();
         }
 
+        long now = _clock.NowMicros;
+        if (_adaptive is { Mode: ShardExecutionMode.AdaptiveTickDriven } tickExec && _shardCount > 1)
+        {
+            tickExec.RunFlushWave(now, tick, _admittedSet.Count);
+            return;
+        }
+
+        FlushShardZeroCore(now, tick);
+    }
+
+    private int PollShardZeroCore(long now, ref int budget)
+    {
+        int dispatched = _shardCount > 1 ? PollShardMarked(0, now, ref budget) : PollMarked(now, ref budget);
+        if (now >= _earliestDeadline)
+        {
+            dispatched += PollDue(now, ref budget);
+        }
+
+        return dispatched;
+    }
+
+    private void FlushShardZeroCore(long now, uint tick)
+    {
         int count = _highWater;
         long earliestFlush = long.MaxValue;
         long previous = _earliestFlushDeadline;
@@ -179,7 +223,6 @@ public sealed partial class QuiclyServer
 
         // One clock read serves the skip decisions of many peers (a Flush reads its own): it is read again before the first
         // skip after a real flush and after every 64 skips, so no skipped peer is judged by a clock older than that.
-        long now = _clock.NowMicros;
         int sinceClock = 0;
         bool stale = false;
         try
@@ -623,6 +666,19 @@ public sealed partial class QuiclyServer
             // peer's flush deadline forward to it (UpdateDeadlines above, then this PollAll's or the next one's FlushAll), and
             // the Poll re-armed the peer's edge for anything published after it.
             MarkWork(slot, notify: false);
+        }
+
+        if (info.PendingAutoShard)
+        {
+            info.PendingAutoShard = false;
+            if (_shardCount > 1 && Volatile.Read(ref _peerShard[slot]) == 0)
+            {
+                int autoShard = (int)((uint)Interlocked.Increment(ref _autoShardCursor) % (uint)_shardCount);
+                if (autoShard != 0)
+                {
+                    AssignPeerShard(peer, autoShard);
+                }
+            }
         }
 
         return dispatched;

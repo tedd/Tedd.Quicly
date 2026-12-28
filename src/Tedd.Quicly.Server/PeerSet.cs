@@ -221,6 +221,18 @@ public sealed class PeerSet
         }
     }
 
+    internal void OrWordsCore(ReadOnlySpan<ulong> source, int addedCount)
+    {
+        ulong[] words = _words;
+        int len = Math.Min(words.Length, source.Length);
+        for (int i = 0; i < len; i++)
+        {
+            words[i] |= source[i];
+        }
+
+        _count += addedCount;
+    }
+
     private void CheckOther(PeerSet other)
     {
         ArgumentNullException.ThrowIfNull(other);

@@ -480,6 +480,7 @@ public sealed partial class QuiclyServer
         public bool Reserved;
         public bool Admitted;
         public bool AwaitingDecision;
+        public bool PendingAutoShard;
 
         public void Reset()
         {
@@ -490,6 +491,7 @@ public sealed partial class QuiclyServer
             Reserved = false;
             Admitted = false;
             AwaitingDecision = false;
+            PendingAutoShard = false;
         }
     }
 }

@@ -14,6 +14,7 @@ public sealed partial class QuiclyServer
     private readonly long[] _pendingFinalizeBits;
     private int _pendingFinalizeCount;
     private int _shardCount = 1;
+    private int _autoShardCursor;
     private ShardLane[]? _shards;
     private Action<int>? _onShardWork;
 
@@ -38,6 +39,16 @@ public sealed partial class QuiclyServer
             throw new InvalidOperationException("Shards must be configured before StartAsync.");
         }
 
+        if (_adaptive is not null)
+        {
+            throw new InvalidOperationException("Cannot call ConfigureShards when ServerOptions.Sharding.Mode is enabled.");
+        }
+
+        ConfigureShardsCore(shardCount, onShardWork);
+    }
+
+    private void ConfigureShardsCore(int shardCount, Action<int>? onShardWork)
+    {
         _shardCount = shardCount;
         _onShardWork = onShardWork;
         if (shardCount > 1)
@@ -52,6 +63,266 @@ public sealed partial class QuiclyServer
         else
         {
             _shards = null;
+        }
+    }
+
+    internal uint CurrentHostTick => Volatile.Read(ref _hostTick);
+
+    internal long GetShardNextDeadlineMicros(int shardIndex)
+    {
+        if (_shards is null || (uint)shardIndex >= (uint)_shards.Length)
+        {
+            return long.MaxValue;
+        }
+
+        ShardLane lane = _shards[shardIndex];
+        return Math.Min(Volatile.Read(ref lane.EarliestDeadline), Volatile.Read(ref lane.EarliestFlushDeadline));
+    }
+
+    internal long TotalPeersPolled()
+    {
+        long total = _peersPolled;
+        ShardLane[]? shards = _shards;
+        if (shards is not null)
+        {
+            for (int i = 1; i < shards.Length; i++)
+            {
+                total += Volatile.Read(ref shards[i].PeersPolled);
+            }
+        }
+
+        return total;
+    }
+
+    internal long TotalPeersFlushed()
+    {
+        long total = _peersFlushed;
+        ShardLane[]? shards = _shards;
+        if (shards is not null)
+        {
+            for (int i = 1; i < shards.Length; i++)
+            {
+                total += Volatile.Read(ref shards[i].PeersFlushed);
+            }
+        }
+
+        return total;
+    }
+
+    internal long TotalPeersDrained()
+    {
+        long total = _peersDrained;
+        ShardLane[]? shards = _shards;
+        if (shards is not null)
+        {
+            for (int i = 1; i < shards.Length; i++)
+            {
+                total += Volatile.Read(ref shards[i].PeersDrained);
+            }
+        }
+
+        return total;
+    }
+
+    internal int PollShardRangeInline(int startShard, int endShard, long now)
+    {
+        int dispatched = 0;
+        int budget = int.MaxValue;
+        for (int s = startShard; s < endShard; s++)
+        {
+            if (s == 0)
+            {
+                dispatched += PollShardZeroCore(now, ref budget);
+            }
+            else
+            {
+                dispatched += PollNonZeroShardAt(s, now, ref budget, checkAutoFlush: false);
+            }
+        }
+
+        return dispatched;
+    }
+
+    internal int PollShardRangeWorker(int startShard, int endShard, long now)
+    {
+        int dispatched = 0;
+        int budget = int.MaxValue;
+        for (int s = startShard; s < endShard; s++)
+        {
+            dispatched += PollNonZeroShardAt(s, now, ref budget, checkAutoFlush: false);
+        }
+
+        return dispatched;
+    }
+
+    internal int EstimateActivePollPeers(long now)
+    {
+        ShardLane[]? shards = _shards;
+        if (shards is null)
+        {
+            return _admittedSet.Count;
+        }
+
+        int words = (Volatile.Read(ref _highWater) + 63) >> 6;
+        if (words == 0)
+        {
+            return 0;
+        }
+
+        int active = 0;
+        for (int s = 0; s < shards.Length; s++)
+        {
+            ShardLane lane = shards[s];
+            long[] wb = lane.WorkBits;
+            for (int w = 0; w < words; w++)
+            {
+                long bits = Volatile.Read(ref wb[w]);
+                if (bits != 0)
+                {
+                    active += BitOperations.PopCount((ulong)bits);
+                }
+            }
+
+            if (now >= Volatile.Read(ref lane.EarliestDeadline) || now >= Volatile.Read(ref lane.EarliestFlushDeadline))
+            {
+                active += 4;
+            }
+        }
+
+        return active;
+    }
+
+    internal void FlushShardRangeInline(int startShard, int endShard, long now, uint tick)
+    {
+        if (startShard == 0 && endShard >= _shardCount)
+        {
+            FlushAllInlineRange(0, _shardCount, now, tick);
+            return;
+        }
+
+        FlushAllInlineRange(startShard, endShard, now, tick);
+    }
+
+    internal void FlushShardRangeWorker(int startShard, int endShard, long now, uint tick)
+    {
+        if (endShard == startShard + 1)
+        {
+            FlushNonZeroShardAt(startShard, now, tick);
+            return;
+        }
+
+        FlushNonZeroShardRangeAt(startShard, endShard, now, tick);
+    }
+
+    private void FlushAllInlineRange(int startShard, int endShard, long now, uint tick)
+    {
+        if (startShard == 0)
+        {
+            FlushShardZeroCore(now, tick);
+            startShard = 1;
+        }
+
+        if (startShard < endShard)
+        {
+            FlushNonZeroShardRangeAt(startShard, endShard, now, tick);
+        }
+    }
+
+    private void FlushNonZeroShardRangeAt(int startShard, int endShard, long now, uint tick)
+    {
+        ShardLane[] shards = _shards!;
+        int[] peerShard = _peerShard;
+        PeerSlot[] slots = _slots;
+        int count = Volatile.Read(ref _highWater);
+        int thread = Environment.CurrentManagedThreadId;
+        int sinceClock = 0;
+        bool stale = false;
+
+        Span<long> earliest = stackalloc long[endShard - startShard];
+        Span<long> previous = stackalloc long[endShard - startShard];
+        for (int s = startShard; s < endShard; s++)
+        {
+            ShardLane lane = shards[s];
+            int idx = s - startShard;
+            earliest[idx] = long.MaxValue;
+            previous[idx] = lane.EarliestFlushDeadline;
+            lane.EarliestFlushDeadline = long.MaxValue;
+        }
+
+        bool scanned = false;
+        try
+        {
+            for (int slot = 0; slot < count; slot++)
+            {
+                int shardIndex = Volatile.Read(ref peerShard[slot]);
+                if (shardIndex < startShard || shardIndex >= endShard)
+                {
+                    continue;
+                }
+
+                QuiclyPeer? peer = slots[slot].Peer;
+                if (peer is null || peer.IsDisposed)
+                {
+                    continue;
+                }
+
+                ShardLane lane = shards[shardIndex];
+                FlushGateDecision decision = peer.CanSkipFlush(now, thread);
+                if (decision != FlushGateDecision.Flush && stale)
+                {
+                    now = _clock.NowMicros;
+                    stale = false;
+                    sinceClock = 0;
+                    decision = peer.CanSkipFlush(now, thread);
+                }
+
+                if (decision == FlushGateDecision.Drain)
+                {
+                    lane.PeersDrained++;
+                    peer.DrainForFlushGate(tick, now);
+                    if (!ReferenceEquals(slots[slot].Peer, peer) || peer.IsDisposed)
+                    {
+                        continue;
+                    }
+
+                    decision = peer.CanSkipFlush(now, thread) == FlushGateDecision.Skip ? FlushGateDecision.Skip : FlushGateDecision.Flush;
+                }
+
+                if (decision == FlushGateDecision.Skip)
+                {
+                    peer.SkipFlush(tick, now);
+                    stale = ++sinceClock == 64;
+                }
+                else
+                {
+                    lane.PeersFlushed++;
+                    peer.FlushAt(now, tick);
+                    stale = true;
+                    if (!ReferenceEquals(slots[slot].Peer, peer))
+                    {
+                        continue;
+                    }
+                }
+
+                UpdateShardDeadlines(lane, slot, peer);
+                long flush = peer.NextFlushDeadlineMicros;
+                int idx = shardIndex - startShard;
+                if (flush < earliest[idx])
+                {
+                    earliest[idx] = flush;
+                }
+            }
+
+            scanned = true;
+        }
+        finally
+        {
+            for (int s = startShard; s < endShard; s++)
+            {
+                ShardLane lane = shards[s];
+                int idx = s - startShard;
+                lane.EarliestFlushDeadline = Math.Min(lane.EarliestFlushDeadline, scanned ? earliest[idx] : previous[idx]);
+            }
         }
     }
 
@@ -138,6 +409,11 @@ public sealed partial class QuiclyServer
 
         long now = _clock.NowMicros;
         int budget = maxItems;
+        return PollNonZeroShardAt(shardIndex, now, ref budget, checkAutoFlush: true);
+    }
+
+    private int PollNonZeroShardAt(int shardIndex, long now, ref int budget, bool checkAutoFlush)
+    {
         int dispatched = PollShardMarked(shardIndex, now, ref budget);
 
         ShardLane lane = _shards![shardIndex];
@@ -146,10 +422,10 @@ public sealed partial class QuiclyServer
             dispatched += PollShardDue(shardIndex, lane, now, ref budget);
         }
 
-        if (_autoFlushMicros > 0 && now >= lane.NextAutoFlush)
+        if (checkAutoFlush && _autoFlushMicros > 0 && now >= lane.NextAutoFlush)
         {
             lane.NextAutoFlush = now + _autoFlushMicros;
-            FlushShard(shardIndex, _hostTick);
+            FlushNonZeroShardAt(shardIndex, now, Volatile.Read(ref _hostTick));
         }
         else if (now >= lane.EarliestFlushDeadline)
         {
@@ -177,6 +453,11 @@ public sealed partial class QuiclyServer
             throw new ArgumentOutOfRangeException(nameof(shardIndex));
         }
 
+        FlushNonZeroShardAt(shardIndex, _clock.NowMicros, tick);
+    }
+
+    private void FlushNonZeroShardAt(int shardIndex, long now, uint tick)
+    {
         ShardLane lane = _shards![shardIndex];
         int count = Volatile.Read(ref _highWater);
         long earliestFlush = long.MaxValue;
@@ -184,7 +465,6 @@ public sealed partial class QuiclyServer
         lane.EarliestFlushDeadline = long.MaxValue;
         bool scanned = false;
         int thread = Environment.CurrentManagedThreadId;
-        long now = _clock.NowMicros;
         int sinceClock = 0;
         bool stale = false;
         try
@@ -213,6 +493,7 @@ public sealed partial class QuiclyServer
 
                 if (decision == FlushGateDecision.Drain)
                 {
+                    lane.PeersDrained++;
                     peer.DrainForFlushGate(tick, now);
                     if (!ReferenceEquals(_slots[slot].Peer, peer) || peer.IsDisposed)
                     {
@@ -229,6 +510,7 @@ public sealed partial class QuiclyServer
                 }
                 else
                 {
+                    lane.PeersFlushed++;
                     peer.FlushAt(now, tick);
                     stale = true;
                     if (!ReferenceEquals(_slots[slot].Peer, peer))
@@ -393,6 +675,7 @@ public sealed partial class QuiclyServer
             return 0;
         }
 
+        lane.PeersPolled++;
         int given = budget;
         int dispatched = PollOverride is { } poll ? poll(peer, given) : peer.PollAt(now, given);
         if (given != int.MaxValue)
@@ -595,6 +878,15 @@ public sealed partial class QuiclyServer
 
         [System.Runtime.InteropServices.FieldOffset(216)]
         public long NextAutoFlush;
+
+        [System.Runtime.InteropServices.FieldOffset(224)]
+        public long PeersPolled;
+
+        [System.Runtime.InteropServices.FieldOffset(232)]
+        public long PeersFlushed;
+
+        [System.Runtime.InteropServices.FieldOffset(240)]
+        public long PeersDrained;
 
         public ShardLane(int words)
         {

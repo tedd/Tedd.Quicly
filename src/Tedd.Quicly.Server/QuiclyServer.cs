@@ -88,6 +88,8 @@ public sealed partial class QuiclyServer : IAsyncDisposable
     private readonly CertificateBinderOptions? _binderOptions;
     private readonly bool _waitForCertificate;
     private readonly HttpSideOptions? _httpSide;
+    private readonly ServerShardOptions _shardOptions;
+    private AdaptiveShardExecutor? _adaptive;
     private readonly EventQueue<AdmissionFailure> _failures = new(MaxQueuedEvents);
     private readonly EventQueue<CertificateConsumerFailure> _consumerFailures = new(MaxQueuedEvents);
     private readonly Action<AdmissionFailure> _raiseFailure;
@@ -215,6 +217,20 @@ public sealed partial class QuiclyServer : IAsyncDisposable
             _onStateChanged = OnPeerStateChanged;
             _preHandshake = OnPreHandshake;
             _accept = OnAccept;
+
+            _shardOptions = options.Sharding;
+            if (_shardOptions.Mode != ShardExecutionMode.Disabled)
+            {
+                _adaptive = new AdaptiveShardExecutor(this, _shardOptions, capacity);
+                if (_adaptive.LogicalShards > 1)
+                {
+                    ConfigureShardsCore(
+                        _adaptive.LogicalShards,
+                        _shardOptions.Mode == ShardExecutionMode.AdaptiveAutonomous
+                            ? _adaptive.SignalAutonomousShard
+                            : null);
+                }
+            }
         }
         catch
         {
@@ -340,6 +356,15 @@ public sealed partial class QuiclyServer : IAsyncDisposable
     /// <summary>The bound endpoint of the HTTP side endpoint while it runs, otherwise <see langword="null"/>.</summary>
     public IPEndPoint? HttpEndPoint => _http is { } http && http.BoundEndpoints.Count > 0 ? http.BoundEndpoints[0] : null;
 
+    /// <summary>Hardware cache and core topology used by the server's adaptive shard engine.</summary>
+    public CpuTopology Topology => _adaptive?.Topology ?? CpuTopology.Current;
+
+    /// <summary>Returns a live diagnostic snapshot of the adaptive multi-threaded shard engine.</summary>
+    public ServerShardTelemetry GetShardTelemetry() =>
+        _adaptive is { } exec
+            ? exec.GetTelemetry()
+            : new ServerShardTelemetry(ShardExecutionMode.Disabled, _shardCount, 1, 0, false, -1, false, false, false, 0, 0, 0, 0);
+
     internal IClock Clock => _clock;
 
     internal AuthFailureRateLimiter RateLimiter => _rateLimiter;
@@ -418,7 +443,7 @@ public sealed partial class QuiclyServer : IAsyncDisposable
         statistics.AdmissionsRejected = _admissionsRejected;
         statistics.AdmissionsPending = _admissionsPending;
         statistics.PollAllCalls = _pollAllCalls;
-        statistics.PeersPolled = _peersPolled;
+        statistics.PeersPolled = TotalPeersPolled();
         statistics.EventHandlerFaults = Interlocked.Read(ref _eventHandlerFaults);
         statistics.EventsDropped = _failures.Dropped + _consumerFailures.Dropped;
     }

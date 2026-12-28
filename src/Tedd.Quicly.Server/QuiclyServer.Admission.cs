@@ -310,6 +310,10 @@ public sealed partial class QuiclyServer
             _slots[slot] = new PeerSlot(peer, _slots[slot].Generation, PeerSlotState.Admitted);
             _admittedSet.AddCore(slot);
             PeerAdmitted?.Invoke(peer);
+            if (_adaptive is not null && _shardCount > 1 && Volatile.Read(ref _peerShard[slot]) == 0)
+            {
+                info.PendingAutoShard = true;
+            }
         }
         else if (to == PeerState.Closing)
         {

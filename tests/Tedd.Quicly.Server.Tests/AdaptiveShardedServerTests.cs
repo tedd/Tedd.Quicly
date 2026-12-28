@@ -296,4 +296,28 @@ public class AdaptiveShardedServerTests
 
         Assert.Equal(peerCount, received.Values.Sum());
     }
+
+    [Fact]
+    public async Task QuiclyServer_AutoRefreshes_CachedClock_On_PollAll_And_FlushAll()
+    {
+        var inner = new Tedd.Quicly.Core.Time.VirtualClock(10_000);
+        var cached = new Tedd.Quicly.Core.Time.CachedClock(inner);
+        await using ServerFixture f = new(o =>
+        {
+            o.PeerOptions.Clock = cached;
+        });
+
+        Assert.Equal(10_000, cached.NowMicros);
+        inner.AdvanceMicros(5_000);
+        Assert.Equal(10_000, cached.NowMicros);
+
+        f.Server.PollAll();
+        Assert.Equal(15_000, cached.NowMicros);
+
+        inner.AdvanceMicros(7_500);
+        Assert.Equal(15_000, cached.NowMicros);
+
+        f.Server.FlushAll();
+        Assert.Equal(22_500, cached.NowMicros);
+    }
 }

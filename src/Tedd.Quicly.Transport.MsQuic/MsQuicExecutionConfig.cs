@@ -9,13 +9,16 @@ namespace Tedd.Quicly.Transport.MsQuic;
 /// <c>QUIC_PARAM_GLOBAL_EXECUTION_CONFIG</c> before the first <see cref="MsQuicRegistration"/> opens.
 /// </summary>
 /// <remarks>
-/// <para>On multi-L3 (dual-CCD / multi-socket) CPUs, <see cref="CreateAdaptive"/> places MsQuic's worker and datapath
-/// partitions on physical performance cores in <c>L3[0]</c> excluding Core 0 (<see cref="UsedSeparateL3Domain"/> = true)
-/// using OS ideal-processor hints (normal priority, without hard affinitization by default) and a short
-/// <see cref="PollingIdleTimeoutUs"/> window. This splits encrypted QUIC/UDP I/O (<c>L3[0]</c>) from
-/// <c>QuiclyServer</c>'s <c>AdaptiveShardExecutor</c> session shards (<c>L3[^1]</c>), eliminates Core 0 DPC stalls and
-/// OS wakeup latency, and lets the OS spill threads gracefully onto free cores under co-tenant load. Dedicated
-/// single-tenant servers may opt into hard affinitization via <c>affinitize: true</c>.</para>
+/// <para>On multi-core hosts (≥ 4 physical cores, &gt; 2 allowed logical processors), <see cref="CreateAdaptive"/>
+/// assigns MsQuic worker/datapath partitions to <b>all physical performance cores excluding Core 0</b> using OS
+/// ideal-processor hints (normal priority, without hard affinitization by default) and a short
+/// <see cref="PollingIdleTimeoutUs"/> window (250 µs). On multi-L3 (dual-CCD / multi-socket) CPUs, non-Core-0
+/// physical cores from <c>L3[0]</c> are ordered first (<see cref="UsedSeparateL3Domain"/> = true) before the
+/// remaining L3 domains: low-to-medium peer counts keep QUIC/UDP I/O split off <c>QuiclyServer</c>'s last-L3
+/// shard domain (<c>L3[^1]</c>), while high-peer bursts (64+ connections) and high-throughput streams seamlessly
+/// scale across all physical cores without partition starvation or SMT sibling busy-poll contention. Dedicated
+/// single-tenant servers may opt into single-L3 confinement (<c>singleL3DomainOnly: true</c>) or hard
+/// affinitization (<c>affinitize: true</c>).</para>
 /// <para>On tiny or heavily constrained hosts (fewer than 4 physical cores or at most 2 allowed logical processors),
 /// <see cref="CreateAdaptive"/> returns <see cref="Default"/> (a no-op) so small VMs and CI runners are never
 /// starved by affinitization or busy-polling.</para>
@@ -26,7 +29,7 @@ public sealed partial class MsQuicExecutionConfig
     public const uint DefaultPollingIdleTimeoutUs = 250;
 
     /// <summary>Default upper bound on the number of MsQuic worker partitions created by <see cref="CreateAdaptive"/>.</summary>
-    public const int DefaultMaxProcessors = 16;
+    public const int DefaultMaxProcessors = 32;
 
     /// <summary>A no-op configuration that leaves MsQuic's stock execution defaults untouched.</summary>
     public static MsQuicExecutionConfig Default { get; } = new()
@@ -75,30 +78,36 @@ public sealed partial class MsQuicExecutionConfig
     /// automatically clamped to 0 on tiny or restricted hosts (&lt;4 physical cores or ≤2 allowed logical threads).
     /// </param>
     /// <param name="preferSeparateL3Domain">
-    /// On multi-L3 CPUs (2+ CCDs / sockets), when <see langword="true"/> (default) places MsQuic on <c>L3[0]</c> physical
-    /// performance cores excluding Core 0 so the last L3 domain (<c>L3[^1]</c>) remains dedicated to <c>QuiclyServer</c>
-    /// shard workers; when <see langword="false"/> co-locates MsQuic on the last L3 domain's physical cores.
+    /// On multi-L3 CPUs (2+ CCDs / sockets), when <see langword="true"/> (default) orders <c>L3[0]</c> physical
+    /// performance cores (excluding Core 0) first so low-to-medium peer counts stay split off <c>QuiclyServer</c>'s
+    /// last-L3 (<c>L3[^1]</c>) shard workers; when <see langword="false"/> orders <c>L3[^1]</c> physical cores first.
     /// </param>
     /// <param name="affinitize">
     /// Set <see cref="QUIC_GLOBAL_EXECUTION_CONFIG_FLAGS.AFFINITIZE"/> (default <see langword="false"/>). Leaving this
-    /// false uses OS ideal-processor placement so MsQuic stays on its target L3 cores on quiet hosts without suffering
-    /// hard-affinity preemption stalls on shared or heavily loaded hosts; dedicated bare-metal servers can pass
-    /// <see langword="true"/>.
+    /// false uses OS ideal-processor placement so MsQuic stays on its target physical cores on quiet hosts without
+    /// suffering hard-affinity preemption stalls on shared or heavily loaded hosts; dedicated bare-metal servers can
+    /// pass <see langword="true"/>.
     /// </param>
     /// <param name="highPriority">
     /// Set <see cref="QUIC_GLOBAL_EXECUTION_CONFIG_FLAGS.HIGH_PRIORITY"/> (default <see langword="false"/>).
     /// Leaving this false prevents busy-polling MsQuic threads from preempting normal-priority shard workers under heavy bursts.
     /// </param>
     /// <param name="maxProcessors">Maximum processor entries to include (default <see cref="DefaultMaxProcessors"/>; ≤0 for uncapped).</param>
+    /// <param name="singleL3DomainOnly">
+    /// When <see langword="false"/> (default), includes physical performance cores across all L3 domains (ordered with
+    /// the preferred L3 domain first) so high-connection-count bursts and streams scale across the whole CPU without
+    /// partition starvation. Pass <see langword="true"/> to restrict MsQuic strictly to the single chosen L3 domain.
+    /// </param>
     public static MsQuicExecutionConfig CreateAdaptive(
         uint pollingIdleTimeoutUs = DefaultPollingIdleTimeoutUs,
         bool preferSeparateL3Domain = true,
         bool affinitize = false,
         bool highPriority = false,
-        int maxProcessors = DefaultMaxProcessors)
+        int maxProcessors = DefaultMaxProcessors,
+        bool singleL3DomainOnly = false)
     {
         HostTopologySnapshot topo = MsQuicHostTopology.Current;
-        return CreateAdaptiveForTopology(in topo, pollingIdleTimeoutUs, preferSeparateL3Domain, affinitize, highPriority, maxProcessors);
+        return CreateAdaptiveForTopology(in topo, pollingIdleTimeoutUs, preferSeparateL3Domain, affinitize, highPriority, maxProcessors, singleL3DomainOnly);
     }
 
     internal static MsQuicExecutionConfig CreateAdaptiveForTopology(
@@ -107,7 +116,8 @@ public sealed partial class MsQuicExecutionConfig
         bool preferSeparateL3Domain = true,
         bool affinitize = false,
         bool highPriority = false,
-        int maxProcessors = DefaultMaxProcessors)
+        int maxProcessors = DefaultMaxProcessors,
+        bool singleL3DomainOnly = false)
     {
         // Guardrail: never affinitize or busy-poll tiny VMs, 2-core CI runners, or unknown fallback topologies.
         if (topo.IsFallback || topo.PhysicalCoreCount < 4 || topo.AllowedLogicalCount <= 2 || topo.L3Domains.Length == 0)
@@ -115,83 +125,54 @@ public sealed partial class MsQuicExecutionConfig
             return Default;
         }
 
-        int domainIndex;
+        int primaryIndex;
         bool separateL3 = false;
         if (topo.L3Domains.Length >= 2)
         {
             if (preferSeparateL3Domain)
             {
-                domainIndex = 0;
+                primaryIndex = 0;
                 separateL3 = true;
             }
             else
             {
-                domainIndex = topo.L3Domains.Length - 1;
+                primaryIndex = topo.L3Domains.Length - 1;
             }
         }
         else
         {
-            domainIndex = 0;
+            primaryIndex = 0;
         }
 
-        HostL3Domain domain = topo.L3Domains[domainIndex];
-        ulong chosenMask = topo.IsHybrid && domain.PerformancePhysicalMask != 0
-            ? domain.PerformancePhysicalMask
-            : domain.PhysicalMask;
-        if (chosenMask == 0)
-        {
-            chosenMask = domain.LogicalMask;
-        }
+        var collected = new List<ushort>(32);
+        int domainCount = topo.L3Domains.Length;
 
-        // Avoid logical CPU 0 (Core 0 DPCs/IRQs) whenever the chosen domain is Group 0 and enough cores remain.
-        if (domain.Group == 0 && (chosenMask & 1UL) != 0)
+        if (singleL3DomainOnly || domainCount == 1)
         {
-            ulong withoutCore0 = chosenMask & ~1UL;
-            int minRemaining = topo.L3Domains.Length >= 2 ? 2 : 3;
-            if (BitOperations.PopCount(withoutCore0) >= minRemaining)
+            AppendDomainProcessors(topo.L3Domains[primaryIndex], topo.IsHybrid, domainCount, separateL3, collected);
+        }
+        else
+        {
+            // Order preferred L3 domain first, then remaining domains in ascending order so low-to-medium peer
+            // counts land on the preferred domain while high-peer bursts scale across all physical P-cores.
+            AppendDomainProcessors(topo.L3Domains[primaryIndex], topo.IsHybrid, domainCount, separateL3, collected);
+            for (int i = 0; i < domainCount; i++)
             {
-                chosenMask = withoutCore0;
-            }
-            else if (separateL3)
-            {
-                ulong logicalNoCore0 = domain.LogicalMask & ~0b11UL;
-                if (BitOperations.PopCount(logicalNoCore0) >= 2)
-                {
-                    chosenMask = logicalNoCore0;
-                }
+                if (i == primaryIndex) continue;
+                AppendDomainProcessors(topo.L3Domains[i], topo.IsHybrid, domainCount, separateL3: false, collected);
             }
         }
 
-        int count = BitOperations.PopCount(chosenMask);
-        if (count == 0)
+        if (collected.Count == 0)
         {
             return Default;
         }
 
-        int cap = maxProcessors > 0 ? Math.Min(count, maxProcessors) : count;
+        int cap = maxProcessors > 0 ? Math.Min(collected.Count, maxProcessors) : collected.Count;
         var processors = new ushort[cap];
-        int baseOffset = domain.FlatProcessorOffset;
-        ulong bits = chosenMask;
-        int written = 0;
-        while (bits != 0 && written < cap)
+        for (int i = 0; i < cap; i++)
         {
-            int bit = BitOperations.TrailingZeroCount(bits);
-            bits &= bits - 1;
-            int flat = baseOffset + bit;
-            if ((uint)flat <= ushort.MaxValue)
-            {
-                processors[written++] = (ushort)flat;
-            }
-        }
-
-        if (written == 0)
-        {
-            return Default;
-        }
-
-        if (written != processors.Length)
-        {
-            Array.Resize(ref processors, written);
+            processors[i] = collected[i];
         }
 
         QUIC_GLOBAL_EXECUTION_CONFIG_FLAGS flags = QUIC_GLOBAL_EXECUTION_CONFIG_FLAGS.NONE;
@@ -211,8 +192,56 @@ public sealed partial class MsQuicExecutionConfig
             PollingIdleTimeoutUs = pollingIdleTimeoutUs,
             Processors = processors,
             UsedSeparateL3Domain = separateL3,
-            SelectedL3Index = domainIndex,
+            SelectedL3Index = primaryIndex,
         };
+    }
+
+    private static void AppendDomainProcessors(
+        in HostL3Domain domain,
+        bool isHybrid,
+        int domainCount,
+        bool separateL3,
+        List<ushort> destination)
+    {
+        ulong chosenMask = isHybrid && domain.PerformancePhysicalMask != 0
+            ? domain.PerformancePhysicalMask
+            : domain.PhysicalMask;
+        if (chosenMask == 0)
+        {
+            chosenMask = domain.LogicalMask;
+        }
+
+        // Avoid logical CPU 0 (Core 0 DPCs/IRQs) whenever the chosen domain is Group 0 and enough cores remain.
+        if (domain.Group == 0 && (chosenMask & 1UL) != 0)
+        {
+            ulong withoutCore0 = chosenMask & ~1UL;
+            int minRemaining = domainCount >= 2 ? 2 : 3;
+            if (BitOperations.PopCount(withoutCore0) >= minRemaining)
+            {
+                chosenMask = withoutCore0;
+            }
+            else if (separateL3)
+            {
+                ulong logicalNoCore0 = domain.LogicalMask & ~0b11UL;
+                if (BitOperations.PopCount(logicalNoCore0) >= 2)
+                {
+                    chosenMask = logicalNoCore0;
+                }
+            }
+        }
+
+        int baseOffset = domain.FlatProcessorOffset;
+        ulong bits = chosenMask;
+        while (bits != 0)
+        {
+            int bit = BitOperations.TrailingZeroCount(bits);
+            bits &= bits - 1;
+            int flat = baseOffset + bit;
+            if ((uint)flat <= ushort.MaxValue)
+            {
+                destination.Add((ushort)flat);
+            }
+        }
     }
 
     internal readonly record struct HostL3Domain(

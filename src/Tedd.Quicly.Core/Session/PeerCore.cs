@@ -1307,6 +1307,19 @@ internal sealed unsafe class PeerCore : IDisposable
         }
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public void ReleaseSendBudgetBytes(long bytes)
+    {
+        if (_atomicSendBudget)
+        {
+            Interlocked.Add(ref _sendBytes, -bytes);
+        }
+        else
+        {
+            _sendBytes -= bytes;
+        }
+    }
+
     /// <summary>
     /// Returns the blocks of send leases whose budget <see cref="ReleaseSendBudget"/> already released, with one pool push
     /// per run of blocks of one class and shard (<see cref="SlabAllocator.ReturnMany"/>; the threads of
@@ -1407,6 +1420,36 @@ internal sealed unsafe class PeerCore : IDisposable
 
         Interlocked.Add(ref _receiveBytes, -lease.Length);
         _allocator.Return(in lease);
+    }
+
+    /// <summary>
+    /// Returns a batch of non-empty receive leases in one budget update and one <see cref="SlabAllocator.ReturnMany"/>
+    /// call (game thread). <paramref name="totalBytes"/> must equal the sum of <see cref="BufferLease.Length"/>.
+    /// </summary>
+    public void ReturnReceiveMany(ReadOnlySpan<BufferLease> leases, long totalBytes)
+    {
+        Interlocked.Add(ref _receiveBytes, -totalBytes);
+        _allocator.ReturnMany(leases);
+    }
+
+    /// <summary>
+    /// Returns a batch of non-empty receive leases after the peer was disposed (shared allocator only).
+    /// </summary>
+    public void ReturnReceiveManyAfterDispose(ReadOnlySpan<BufferLease> leases)
+    {
+        if (_ownsAllocator || _allocator.IsDisposed || leases.IsEmpty)
+        {
+            return;
+        }
+
+        try
+        {
+            _allocator.ReturnMany(leases);
+        }
+        catch (ObjectDisposedException)
+        {
+            // The owner of the shared allocator disposed it between the check and the return: the blocks went with it.
+        }
     }
 
     /// <summary>

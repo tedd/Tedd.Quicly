@@ -780,15 +780,8 @@ internal sealed unsafe partial class ReliableOrderedEngine : ChannelEngine
 
         if (coalesced)
         {
-            // Bytes are now owned by the single carrier slab lease; release all member entries & slabs immediately.
-            int m = first;
-            while (m >= 0)
-            {
-                int next = links[m];
-                entries[m].Aux1 = Finished;
-                _core.CompleteEntry(m, DeliveryStatus.Delivered);
-                m = next;
-            }
+            // Bytes are now owned by the single carrier slab lease; release all member entries & slabs in batched ReturnMany runs.
+            CompleteCoalescedMembers(first);
         }
 
         send.InFlightCount += members;
@@ -808,6 +801,53 @@ internal sealed unsafe partial class ReliableOrderedEngine : ChannelEngine
         peerCounters.StreamSends++;
         peerCounters.StreamBytesSent += bytes;
         return true;
+    }
+
+    [ThreadStatic]
+    private static BufferLease[]? t_coalescedReturnBatch;
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static BufferLease[] AllocateCoalescedReturnBatch() => t_coalescedReturnBatch = new BufferLease[32];
+
+    private void CompleteCoalescedMembers(int first)
+    {
+        SendEntryTable entries = _core.Entries;
+        NativeArray<int> links = entries.Next;
+        NativeArray<BufferLease> leases = entries.Leases;
+        BufferLease[] batch = t_coalescedReturnBatch ?? AllocateCoalescedReturnBatch();
+        ref BufferLease batchRef = ref MemoryMarshal.GetArrayDataReference(batch);
+        int batchCount = 0;
+        long batchBytes = 0;
+        int m = first;
+        while (m >= 0)
+        {
+            int next = links[m];
+            entries[m].Aux1 = Finished;
+            BufferLease lease = leases[m];
+            if (!lease.IsEmpty)
+            {
+                leases[m] = BufferLease.Empty;
+                Unsafe.Add(ref batchRef, (nuint)(uint)batchCount) = lease;
+                batchCount++;
+                batchBytes += lease.Length;
+                if (batchCount == 32)
+                {
+                    _core.ReleaseSendBudgetBytes(batchBytes);
+                    _core.ReturnSendBlocks(batch.AsSpan(0, 32));
+                    batchCount = 0;
+                    batchBytes = 0;
+                }
+            }
+
+            _core.CompleteEntry(m, DeliveryStatus.Delivered);
+            m = next;
+        }
+
+        if (batchCount != 0)
+        {
+            _core.ReleaseSendBudgetBytes(batchBytes);
+            _core.ReturnSendBlocks(batch.AsSpan(0, batchCount));
+        }
     }
 
     private bool TryOpenStream(int local, ref OrderedSendState send, ChannelDefinition channel, int credit)

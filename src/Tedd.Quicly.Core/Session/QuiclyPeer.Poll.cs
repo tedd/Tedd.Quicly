@@ -117,7 +117,9 @@ public sealed unsafe partial class QuiclyPeer
         return PollAt(_clock.NowMicros, maxItems);
     }
 
-    // Why: [ALG-01] Allow QuiclyServer to share its per-pass monotonic timestamp across PollShard/PollAll peers.
+    // Why: [ALG-01][JIT-03b] Allow QuiclyServer to share its per-pass monotonic timestamp across PollShard/PollAll peers
+    // while keeping PollShardMarked compact in L1I/uop-cache and avoiding empty calls / unconditional atomics.
+    [MethodImpl(MethodImplOptions.NoInlining)]
     internal int PollAt(long now, int maxItems = int.MaxValue)
     {
         if (_closedRaised || _inPoll)
@@ -140,21 +142,40 @@ public sealed unsafe partial class QuiclyPeer
         {
             _core.NotePass(now);
             DrainCompletionsMarking(); // a completion that reaches an engine here is the next Flush's to follow up
-            bool immediate = DrainForeignSends();
-            RetrySendWaiters();
-            if (immediate && _state == PeerState.Connected)
+            if (_front is not null && (_hasHeldForeign || !_front.IsEmpty))
             {
-                // An Immediate send from another thread: its scheduler pass runs here, on the game thread.
-                FlushImmediate();
+                bool immediate = DrainForeignSends();
+                if (_sendWaiters.Count != 0)
+                {
+                    RetrySendWaiters();
+                }
+
+                if (immediate && _state == PeerState.Connected)
+                {
+                    // An Immediate send from another thread: its scheduler pass runs here, on the game thread.
+                    FlushImmediate();
+                }
+            }
+            else if (_sendWaiters.Count != 0)
+            {
+                RetrySendWaiters();
             }
 
             ProcessSignals(now);
 
             // A bulk object's next range starts here: BeginBulkSendAsync is the game thread's, while the range that just
             // finished completed on the thread pool and only raised the work signal that brought the host back.
-            PumpBulkObjects();
+            if (_bulkObjects is not null)
+            {
+                PumpBulkObjects();
+            }
+
             long next = RunTimers(now);
-            RaiseTransitions(holdClosed: true);
+            if (_transitionCount != 0)
+            {
+                RaiseTransitions(holdClosed: true);
+            }
+
             if (_disposed)
             {
                 return 0;
@@ -169,13 +190,21 @@ public sealed unsafe partial class QuiclyPeer
                 }
             }
 
-            ResumePendedStreams();
-            ResumeCreditPended();
+            if (_core.RetiredPendedStreams is not null || !_core.PendedStreams.IsEmpty)
+            {
+                ResumePendedStreams();
+            }
+
+            if (_core.Credit.NeedsResume(_transport))
+            {
+                ResumeCreditPended();
+            }
+
             if (_state == PeerState.Closed)
             {
                 FinishClosed();
             }
-            else
+            else if (_transitionCount != 0)
             {
                 RaiseTransitions(holdClosed: false);
             }

@@ -728,7 +728,7 @@ internal sealed unsafe partial class ReliableOrderedEngine : ChannelEngine
 
             segments[0] = new TransportSegment(dst, offset);
             submittedSegments = 1;
-            _core.AttachLease(carrier, in coalescedLease, offset);
+            _core.AttachLeaseWithPointer(carrier, in coalescedLease, dst, offset);
             coalesced = true;
         }
 

@@ -90,9 +90,13 @@ internal struct StreamRecord
 internal sealed class StreamTable
 {
     private StreamRecord[] _records = new StreamRecord[8];
+    private int _midMessageCount;
 
     /// <summary>Live records.</summary>
     public int Count { get; private set; }
+
+    /// <summary>True when at least one stream may currently have a non-zero mid-message watch stamp.</summary>
+    public bool HasMidMessage => Volatile.Read(ref _midMessageCount) != 0;
 
     /// <summary>The record of <paramref name="id"/>, or a null reference (<see cref="Unsafe.IsNullRef{T}(ref readonly T)"/>).</summary>
     /// <param name="id">The stream.</param>
@@ -143,6 +147,10 @@ internal sealed class StreamTable
         {
             Count++;
         }
+        else if (Volatile.Read(ref r.MidMessageMicros) != 0)
+        {
+            NoteProgress(ref r, 0);
+        }
 
         r = default;
         r.Id = id;
@@ -162,11 +170,39 @@ internal sealed class StreamTable
     /// <summary>
     /// Records progress on a message being received on <paramref name="record"/> (transport thread): arms the
     /// mid-message idle watch of PROTOCOL.md §7 at <paramref name="nowMicros"/>, or clears it when the message is
-    /// complete.
+    /// complete. Maintains an exact upper bound <see cref="HasMidMessage"/> so steady-state polls skip full table scans.
     /// </summary>
     /// <param name="record">The stream's record.</param>
     /// <param name="nowMicros">Clock micros of the callback, or 0 to stop watching.</param>
-    public static void NoteProgress(ref StreamRecord record, long nowMicros) => Volatile.Write(ref record.MidMessageMicros, nowMicros);
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public void NoteProgress(ref StreamRecord record, long nowMicros)
+    {
+        long cur = Volatile.Read(ref record.MidMessageMicros);
+        if (nowMicros == 0)
+        {
+            if (cur != 0 && Interlocked.CompareExchange(ref record.MidMessageMicros, 0, cur) == cur)
+            {
+                Interlocked.Decrement(ref _midMessageCount);
+            }
+
+            return;
+        }
+
+        if (cur != 0 && Interlocked.CompareExchange(ref record.MidMessageMicros, nowMicros, cur) == cur)
+        {
+            return;
+        }
+
+        ArmProgressSlow(ref record, nowMicros);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private void ArmProgressSlow(ref StreamRecord record, long nowMicros)
+    {
+        // Only the transport thread transitions 0 -> non-zero; game thread only clears non-zero -> 0 via CAS.
+        Interlocked.Increment(ref _midMessageCount);
+        Volatile.Write(ref record.MidMessageMicros, nowMicros);
+    }
 
     /// <summary>
     /// Takes the next stream whose message has made no progress since <paramref name="cutoff"/> and stops watching it
@@ -177,6 +213,12 @@ internal sealed class StreamTable
     /// <returns><see langword="false"/> when no stream is overdue.</returns>
     public bool TryTakeIdle(long cutoff, out TransportStreamId id)
     {
+        if (Volatile.Read(ref _midMessageCount) == 0)
+        {
+            id = default;
+            return false;
+        }
+
         StreamRecord[] records = Volatile.Read(ref _records);
         for (int i = 0; i < records.Length; i++)
         {
@@ -192,6 +234,7 @@ internal sealed class StreamTable
                 continue; // the transport thread moved on: it is not idle after all
             }
 
+            Interlocked.Decrement(ref _midMessageCount);
             id = UnpackId(Volatile.Read(ref r.IdWord));
             return true;
         }
@@ -207,6 +250,11 @@ internal sealed class StreamTable
     /// <returns>The oldest stamp.</returns>
     public long EarliestMidMessage()
     {
+        if (Volatile.Read(ref _midMessageCount) == 0)
+        {
+            return long.MaxValue;
+        }
+
         StreamRecord[] records = Volatile.Read(ref _records);
         long earliest = long.MaxValue;
         for (int i = 0; i < records.Length; i++)
@@ -229,6 +277,7 @@ internal sealed class StreamTable
     public void Clear()
     {
         Array.Clear(_records);
+        Volatile.Write(ref _midMessageCount, 0);
         Count = 0;
     }
 
@@ -239,6 +288,11 @@ internal sealed class StreamTable
         ref StreamRecord r = ref Find(id);
         if (!Unsafe.IsNullRef(ref r))
         {
+            if (Volatile.Read(ref r.MidMessageMicros) != 0)
+            {
+                NoteProgress(ref r, 0);
+            }
+
             r = default;
             Count--;
         }

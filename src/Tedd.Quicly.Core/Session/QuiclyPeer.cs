@@ -154,6 +154,8 @@ public sealed unsafe partial class QuiclyPeer : IDisposable
 
         _latest = _core.GetEngine(ChannelMode.ReliableLatest) as ReliableLatestEngine;
         _bulk = _core.GetEngine(ChannelMode.Bulk) as BulkEngine;
+        _ordered = _core.GetEngine(ChannelMode.ReliableOrdered) as ReliableOrderedEngine;
+        _customEngines = options.EngineFactory is not null;
         _passEngines = _latest is not null || _bulk is not null;
     }
 

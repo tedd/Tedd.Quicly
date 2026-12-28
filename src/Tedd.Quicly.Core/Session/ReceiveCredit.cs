@@ -703,6 +703,14 @@ internal sealed unsafe class ReceiveCredit : IDisposable
     /// </summary>
     public bool HasWork => _changed || Volatile.Read(ref _recheck) != 0 || !Volatile.Read(ref _pended).IsEmpty || HasRetiredStreams;
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal bool NeedsResume(ITransport? transport) =>
+        _changed
+        || Volatile.Read(ref _recheck) != 0
+        || !Volatile.Read(ref _pended).IsEmpty
+        || Volatile.Read(ref _retiredPended) is not null
+        || (transport is null && _parkedCount != 0);
+
     /// <summary>
     /// Collects the streams that were held back since the last call and resumes those whose channel has credit again
     /// (game thread: the end of <see cref="QuiclyPeer.Drain"/>, every <see cref="QuiclyPeer.Poll"/>, a handler

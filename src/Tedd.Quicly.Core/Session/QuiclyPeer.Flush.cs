@@ -53,8 +53,16 @@ public sealed unsafe partial class QuiclyPeer
             _core.NotePass(now);
             OpenFlushGate();
             DrainCompletions();
-            DrainForeignSends();
-            RetrySendWaiters();
+            if (_front is not null && (_hasHeldForeign || !_front.IsEmpty))
+            {
+                DrainForeignSends();
+            }
+
+            if (_sendWaiters.Count != 0)
+            {
+                RetrySendWaiters();
+            }
+
             long next = RunTimers(now);
             long engineDeadline = long.MaxValue;
             if (_state == PeerState.Connected)
@@ -75,7 +83,10 @@ public sealed unsafe partial class QuiclyPeer
 
             _engineDeadline = engineDeadline;
             UpdateNextDeadline(next);
-            CompleteFlushWaiters(all: false);
+            if (_flushWaiters.Count != 0)
+            {
+                CompleteFlushWaiters(all: false);
+            }
         }
         finally
         {

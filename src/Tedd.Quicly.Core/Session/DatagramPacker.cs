@@ -346,7 +346,7 @@ internal sealed unsafe class DatagramPacker
             return false;
         }
 
-        _core.AttachLease(slot, in lease, 0);
+        _core.AttachLeaseWithPointer(slot, in lease, buffer, 0);
         _buffer = buffer;
         _length = PackedContainer.WriteHeader(new Span<byte>(_buffer, _maxPayload), _tick, _hasTick);
         _count = 0;

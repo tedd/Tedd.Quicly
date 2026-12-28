@@ -1872,6 +1872,13 @@ internal sealed unsafe class PeerCore : IDisposable
         Entries[slot].Payload = new TransportSegment(_allocator.GetPointer(in lease), length);
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal void AttachLeaseWithPointer(int slot, in BufferLease lease, byte* pointer, int length)
+    {
+        Entries.Leases[slot] = lease;
+        Entries[slot].Payload = new TransportSegment(pointer, length);
+    }
+
     /// <summary>Points the entry's payload segment at caller memory (pinned or native; valid until the completion).</summary>
     /// <param name="slot">The entry.</param>
     /// <param name="data">The payload.</param>

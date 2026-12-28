@@ -1,5 +1,6 @@
 using System.Buffers;
 using System.Buffers.Binary;
+using System.Runtime.CompilerServices;
 using System.Security.Cryptography;
 using System.Text;
 using Tedd.Quicly.Core.Channels;
@@ -132,7 +133,22 @@ public sealed unsafe partial class QuiclyPeer
 
     // ------------------------------------------------------------------ signals from the transport thread
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private void ProcessSignals(long now)
+    {
+        if (Volatile.Read(ref _signals) != 0)
+        {
+            ProcessSignalsCore(now);
+        }
+
+        if (!_pongs.IsEmpty || !_streamPings.IsEmpty)
+        {
+            DrainPongs(now);
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private void ProcessSignalsCore(long now)
     {
         int signals = Interlocked.Exchange(ref _signals, 0);
         if (signals != 0)
@@ -191,8 +207,6 @@ public sealed unsafe partial class QuiclyPeer
                 OnTransportClosed();
             }
         }
-
-        DrainPongs(now);
     }
 
     private void OnTransportConnected(long now)
@@ -729,7 +743,10 @@ public sealed unsafe partial class QuiclyPeer
                     }
                 }
 
-                next = SweepIdleStreams(now, next);
+                if (_streamIdleMicros > 0 && _core.Streams.HasMidMessage)
+                {
+                    next = SweepIdleStreams(now, next);
+                }
 
                 // An object is several transfers, and a sender that stops between two of them leaves no stream to reset:
                 // this is what keeps its peer from waiting for bytes that are never coming (QuiclyPeer.Bulk.cs).
@@ -742,10 +759,17 @@ public sealed unsafe partial class QuiclyPeer
                 {
                     // Deadlines a Poll serves too (the request table's timeouts, docs/design/session-layer.md §7.8): the
                     // engines' Tick belongs to the scheduler pass, but a request must time out even for a host that only polls.
-                    ReadOnlySpan<ChannelEngine> engines = _core.ActiveEngines;
-                    for (int i = 0; i < engines.Length; i++)
+                    if (_customEngines)
                     {
-                        engines[i].RunPollDeadlines(now, ref next);
+                        ReadOnlySpan<ChannelEngine> engines = _core.ActiveEngines;
+                        for (int i = 0; i < engines.Length; i++)
+                        {
+                            engines[i].RunPollDeadlines(now, ref next);
+                        }
+                    }
+                    else if (_ordered is { HasPendingRequests: true } ordered)
+                    {
+                        ordered.RunPollDeadlines(now, ref next);
                     }
                 }
 
@@ -828,6 +852,7 @@ public sealed unsafe partial class QuiclyPeer
         }
     }
 
+    [MethodImpl(MethodImplOptions.NoInlining)]
     private void DrainPongs(long now)
     {
         while (_pongs.TryDequeue(out PongSample sample))

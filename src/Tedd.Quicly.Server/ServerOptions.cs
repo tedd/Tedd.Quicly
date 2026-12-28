@@ -97,6 +97,9 @@ public sealed class ServerOptions
     /// <summary>How long <see cref="QuiclyServer.StopAsync"/> waits for peers to close before it disposes the rest. Default 5 s.</summary>
     public TimeSpan ShutdownTimeout { get; set; } = TimeSpan.FromSeconds(5);
 
+    /// <summary>Hardware- and load-adaptive multi-threaded shard execution options. Disabled by default for backwards compatibility.</summary>
+    public ServerShardOptions Sharding { get; } = new();
+
     /// <summary>Checks every value.</summary>
     /// <exception cref="ArgumentException">A value is missing or out of range (the message says which).</exception>
     internal void Validate()
@@ -122,6 +125,7 @@ public sealed class ServerOptions
         OptionChecks.CheckCloseReason(ShutdownReason, nameof(ShutdownReason));
         Admission.Validate();
         Sessions.Validate();
+        Sharding.Validate();
         Http?.Validate();
         for (int i = 0; i < CertificateConsumers.Count; i++)
         {

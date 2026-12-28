@@ -4,6 +4,7 @@ using Tedd.Quicly.Core.Channels;
 using Tedd.Quicly.Core.Memory;
 using Tedd.Quicly.Core.Primitives;
 using Tedd.Quicly.Core.State;
+using Tedd.Quicly.Core.Transport;
 
 namespace Tedd.Quicly.Core.Session.Engines;
 
@@ -192,16 +193,18 @@ internal static unsafe class EnginePayload
     public static void Commit(PeerCore core, int slot, ref SendRequest request, in PreparedPayload payload)
     {
         SendEntryTable entries = core.Entries;
+        SendEntry* entry = entries.Entries.Pointer + slot;
         if (!payload.Lease.IsEmpty)
         {
-            entries.Leases[slot] = payload.Lease;
+            entries.Leases.Pointer[slot] = payload.Lease;
+            entry->InternalFlags |= SendEntry.InternalHasLease;
         }
 
-        core.SetPayload(slot, payload.Pointer, payload.Length);
+        entry->Payload = new TransportSegment(payload.Pointer, payload.Length);
         if (payload.Pin != 0)
         {
             entries.PinHandles[slot] = payload.Pin;
-            entries[slot].Flags |= SendEntryFlags.Pinned;
+            entry->Flags |= SendEntryFlags.Pinned;
         }
 
         if (payload.SharedTable is { } shared)
@@ -232,13 +235,12 @@ internal static unsafe class EnginePayload
             return true;
         }
 
-        if (!core.TryRentSend(length, out BufferLease lease))
+        if (!core.TryRentSendWithPointer(length, out BufferLease lease, out byte* target))
         {
             return false;
         }
 
-        // The lease is at least `length` bytes (TryRentSend), so one address lookup serves both the copy and the entry.
-        byte* target = core.GetPointer(in lease);
+        // The lease is at least `length` bytes (TryRentSend), and its pointer was computed during rent.
         payload.Lease = lease;
         payload.Rented = true;
         payload.Pointer = target;

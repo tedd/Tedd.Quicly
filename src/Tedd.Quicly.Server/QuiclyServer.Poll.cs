@@ -1,4 +1,6 @@
 using System.Numerics;
+using System.Runtime.InteropServices;
+using System.Runtime.Intrinsics;
 using Tedd.Quicly.Core.Control;
 using Tedd.Quicly.Core.Session;
 
@@ -16,6 +18,10 @@ public sealed partial class QuiclyServer
     private long _peersPolled;
     private long _peersFlushed;
     private long _peersDrained;
+    private long _prevTotalPeersFlushed;
+    private int _lastPollActivePeers;
+    private int _lastSendSharedAdmitted;
+    private bool _hasFlushedOnce;
     private long _earliestFlushDeadline = long.MaxValue;
 
     /// <summary>The tick the host last passed to <see cref="FlushAll"/>, which <see cref="FlushDue"/> passes on.</summary>
@@ -29,10 +35,10 @@ public sealed partial class QuiclyServer
     internal Func<QuiclyPeer, int, int>? PollOverride { get; set; }
 
     /// <summary>Peers <see cref="FlushAll"/> really flushed (the others its gate proved idle); for tests and measurements.</summary>
-    internal long PeersFlushed => _peersFlushed;
+    internal long PeersFlushed => TotalPeersFlushed();
 
     /// <summary>Peers whose completions <see cref="FlushAll"/> drained without a Flush first; for tests and measurements.</summary>
-    internal long PeersDrained => _peersDrained;
+    internal long PeersDrained => TotalPeersDrained();
 
     /// <summary>
     /// Clock micros (<see cref="PeerOptions.Clock"/>) of the earliest deadline <see cref="PollAll"/> has to serve: the
@@ -103,10 +109,32 @@ public sealed partial class QuiclyServer
 
             long now = _clock.NowMicros;
             int budget = maxItems;
-            int dispatched = _shardCount > 1 ? PollShardMarked(0, now, ref budget) : PollMarked(now, ref budget);
-            if (now >= _earliestDeadline)
+            int dispatched;
+            if (_adaptive is { Mode: ShardExecutionMode.AdaptiveTickDriven } tickExec && _shardCount > 1)
             {
-                dispatched += PollDue(now, ref budget);
+                if (budget == int.MaxValue)
+                {
+                    int activeEstimate = EstimateActivePollPeers(now);
+                    _lastPollActivePeers = activeEstimate;
+                    dispatched = tickExec.RunPollWave(now, activeEstimate);
+                }
+                else
+                {
+                    dispatched = PollShardZeroCore(now, ref budget);
+                    for (int s = 1; s < _shardCount && budget > 0; s++)
+                    {
+                        dispatched += PollNonZeroShardAt(s, now, ref budget, checkAutoFlush: false);
+                    }
+                }
+
+                if (Volatile.Read(ref _pendingFinalizeCount) != 0)
+                {
+                    DrainPendingFinalizations();
+                }
+            }
+            else
+            {
+                dispatched = PollShardZeroCore(now, ref budget);
             }
 
             if (now >= _sessions.EarliestExpiry)
@@ -170,6 +198,52 @@ public sealed partial class QuiclyServer
             ActivatePending();
         }
 
+        long now = _clock.NowMicros;
+        if (_adaptive is { Mode: ShardExecutionMode.AdaptiveTickDriven } tickExec && _shardCount > 1)
+        {
+            int admitted = _admittedSet.Count;
+            long flushedBefore = TotalPeersFlushed();
+            int recentFlushed = _hasFlushedOnce
+                ? (int)Math.Clamp(flushedBefore - _prevTotalPeersFlushed, 0, admitted)
+                : admitted;
+            int activeHint = Math.Max(recentFlushed, Math.Max(_lastPollActivePeers, _lastSendSharedAdmitted));
+            if (activeHint > admitted)
+            {
+                activeHint = admitted;
+            }
+
+            _lastSendSharedAdmitted = 0;
+            int idlePeers = admitted - activeHint;
+            // Idle quiescent peers hit the ~15ns CanSkipFlush->SkipFlush path (~32x cheaper than an active FlushAt).
+            int effectiveFlushWork = activeHint + (idlePeers >> 5);
+            tickExec.RunFlushWave(now, tick, effectiveFlushWork);
+            _prevTotalPeersFlushed = flushedBefore;
+            _hasFlushedOnce = true;
+            return;
+        }
+
+        FlushShardZeroCore(now, tick);
+    }
+
+    private int PollShardZeroCore(long now, ref int budget)
+    {
+        int dispatched = _shardCount > 1 ? PollShardMarked(0, now, ref budget) : PollMarked(now, ref budget);
+        if (now >= _earliestDeadline)
+        {
+            dispatched += PollDue(now, ref budget);
+        }
+
+        return dispatched;
+    }
+
+    private void FlushShardZeroCore(long now, uint tick)
+    {
+        if (_shards is { } shards)
+        {
+            FlushDenseShard(0, shards[0], now, tick, isShardZero: true);
+            return;
+        }
+
         int count = _highWater;
         long earliestFlush = long.MaxValue;
         long previous = _earliestFlushDeadline;
@@ -179,7 +253,6 @@ public sealed partial class QuiclyServer
 
         // One clock read serves the skip decisions of many peers (a Flush reads its own): it is read again before the first
         // skip after a real flush and after every 64 skips, so no skipped peer is judged by a clock older than that.
-        long now = _clock.NowMicros;
         int sinceClock = 0;
         bool stale = false;
         try
@@ -188,11 +261,6 @@ public sealed partial class QuiclyServer
             {
                 QuiclyPeer? peer = _slots[slot].Peer;
                 if (peer is null || peer.IsDisposed)
-                {
-                    continue;
-                }
-
-                if (_shardCount > 1 && Volatile.Read(ref _peerShard[slot]) != 0)
                 {
                     continue;
                 }
@@ -261,6 +329,12 @@ public sealed partial class QuiclyServer
     /// </summary>
     private void FlushDue(long now)
     {
+        if (_shards is { } shards)
+        {
+            FlushDenseShardDue(shards[0], now, isShardZero: true);
+            return;
+        }
+
         long earliest = long.MaxValue;
         long[] deadlines = _flushDeadlines;
         int count = _highWater;
@@ -273,66 +347,73 @@ public sealed partial class QuiclyServer
         bool scanned = false;
         try
         {
-            if (_shardCount > 1)
+            if (Vector256.IsHardwareAccelerated && count >= Vector256<long>.Count)
             {
-                // Why: when sharding is active, ignore non-zero shards' deadlines so Shard 0 never
-                // re-scans FlushDue on every PollAll pass waiting for another shard's peer.
-                for (; slot < count; slot++)
+                ref long d0 = ref MemoryMarshal.GetArrayDataReference(deadlines);
+                Vector256<long> nowVector = Vector256.Create(now);
+                Vector256<long> minimum = Vector256.Create(long.MaxValue);
+                int last = count - Vector256<long>.Count;
+                for (; slot <= last; slot += Vector256<long>.Count)
                 {
-                    if (Volatile.Read(ref _peerShard[slot]) != 0)
+                    Vector256<long> block = Vector256.LoadUnsafe(ref d0, (nuint)slot);
+                    uint notDue = Vector256.GreaterThan(block, nowVector).ExtractMostSignificantBits();
+                    if (notDue != 0xFu)
                     {
-                        continue;
-                    }
-
-                    if (deadlines[slot] <= now)
-                    {
-                        FlushSlot(slot);
-                    }
-
-                    earliest = Math.Min(earliest, deadlines[slot]);
-                }
-            }
-            else
-            {
-                if (Vector.IsHardwareAccelerated && count >= Vector<long>.Count)
-                {
-                    Vector<long> nowVector = new(now);
-                    Vector<long> minimum = new(long.MaxValue);
-                    int last = count - Vector<long>.Count;
-                    for (; slot <= last; slot += Vector<long>.Count)
-                    {
-                        Vector<long> block = new(deadlines, slot);
-                        if (Vector.LessThanOrEqualAny(block, nowVector))
+                        uint due = (~notDue) & 0xFu;
+                        while (due != 0)
                         {
-                            for (int k = slot; k < slot + Vector<long>.Count; k++)
-                            {
-                                if (deadlines[k] <= now)
-                                {
-                                    FlushSlot(k);
-                                }
-                            }
-
-                            block = new Vector<long>(deadlines, slot);
+                            int laneBit = BitOperations.TrailingZeroCount(due);
+                            due &= due - 1;
+                            FlushSlot(slot + laneBit);
                         }
 
-                        minimum = Vector.Min(minimum, block);
+                        block = Vector256.LoadUnsafe(ref d0, (nuint)slot);
                     }
 
-                    for (int k = 0; k < Vector<long>.Count; k++)
-                    {
-                        earliest = Math.Min(earliest, minimum[k]);
-                    }
+                    minimum = Vector256.Min(minimum, block);
                 }
 
-                for (; slot < count; slot++)
+                Vector128<long> min128 = Vector128.Min(minimum.GetLower(), minimum.GetUpper());
+                earliest = Math.Min(min128.GetElement(0), min128.GetElement(1));
+            }
+            else if (Vector.IsHardwareAccelerated && count >= Vector<long>.Count)
+            {
+                Vector<long> nowVector = new(now);
+                Vector<long> minimum = new(long.MaxValue);
+                int last = count - Vector<long>.Count;
+                for (; slot <= last; slot += Vector<long>.Count)
                 {
-                    if (deadlines[slot] <= now)
+                    Vector<long> block = new(deadlines, slot);
+                    if (Vector.LessThanOrEqualAny(block, nowVector))
                     {
-                        FlushSlot(slot);
+                        for (int k = slot; k < slot + Vector<long>.Count; k++)
+                        {
+                            if (deadlines[k] <= now)
+                            {
+                                FlushSlot(k);
+                            }
+                        }
+
+                        block = new Vector<long>(deadlines, slot);
                     }
 
-                    earliest = Math.Min(earliest, deadlines[slot]);
+                    minimum = Vector.Min(minimum, block);
                 }
+
+                for (int k = 0; k < Vector<long>.Count; k++)
+                {
+                    earliest = Math.Min(earliest, minimum[k]);
+                }
+            }
+
+            for (; slot < count; slot++)
+            {
+                if (deadlines[slot] <= now)
+                {
+                    FlushSlot(slot);
+                }
+
+                earliest = Math.Min(earliest, deadlines[slot]);
             }
 
             scanned = true;
@@ -454,6 +535,11 @@ public sealed partial class QuiclyServer
 
     private int PollDue(long now, ref int budget)
     {
+        if (_shards is { } shards)
+        {
+            return PollDenseShardDue(0, shards[0], now, ref budget, isShardZero: true);
+        }
+
         int dispatched = 0;
         long earliest = long.MaxValue;
         long[] deadlines = _deadlines;
@@ -468,66 +554,73 @@ public sealed partial class QuiclyServer
         bool scanned = false;
         try
         {
-            if (_shardCount > 1)
+            if (Vector256.IsHardwareAccelerated && count >= Vector256<long>.Count)
             {
-                // Why: when sharding is active, ignore non-zero shards' deadlines so Shard 0 never
-                // re-scans PollDue on every PollAll pass waiting for another shard's peer.
-                for (; slot < count; slot++)
+                ref long d0 = ref MemoryMarshal.GetArrayDataReference(deadlines);
+                Vector256<long> nowVector = Vector256.Create(now);
+                Vector256<long> minimum = Vector256.Create(long.MaxValue);
+                int last = count - Vector256<long>.Count;
+                for (; slot <= last; slot += Vector256<long>.Count)
                 {
-                    if (Volatile.Read(ref _peerShard[slot]) != 0)
+                    Vector256<long> block = Vector256.LoadUnsafe(ref d0, (nuint)slot);
+                    uint notDue = Vector256.GreaterThan(block, nowVector).ExtractMostSignificantBits();
+                    if (notDue != 0xFu)
                     {
-                        continue;
-                    }
-
-                    if (deadlines[slot] <= now)
-                    {
-                        dispatched += PollSlot(slot, now, ref budget);
-                    }
-
-                    earliest = Math.Min(earliest, deadlines[slot]);
-                }
-            }
-            else
-            {
-                if (Vector.IsHardwareAccelerated && count >= Vector<long>.Count)
-                {
-                    Vector<long> nowVector = new(now);
-                    Vector<long> minimum = new(long.MaxValue);
-                    int last = count - Vector<long>.Count;
-                    for (; slot <= last; slot += Vector<long>.Count)
-                    {
-                        Vector<long> block = new(deadlines, slot);
-                        if (Vector.LessThanOrEqualAny(block, nowVector))
+                        uint due = (~notDue) & 0xFu;
+                        while (due != 0)
                         {
-                            for (int k = slot; k < slot + Vector<long>.Count; k++)
-                            {
-                                if (deadlines[k] <= now)
-                                {
-                                    dispatched += PollSlot(k, now, ref budget);
-                                }
-                            }
-
-                            block = new Vector<long>(deadlines, slot);
+                            int laneBit = BitOperations.TrailingZeroCount(due);
+                            due &= due - 1;
+                            dispatched += PollSlot(slot + laneBit, now, ref budget);
                         }
 
-                        minimum = Vector.Min(minimum, block);
+                        block = Vector256.LoadUnsafe(ref d0, (nuint)slot);
                     }
 
-                    for (int k = 0; k < Vector<long>.Count; k++)
-                    {
-                        earliest = Math.Min(earliest, minimum[k]);
-                    }
+                    minimum = Vector256.Min(minimum, block);
                 }
 
-                for (; slot < count; slot++)
+                Vector128<long> min128 = Vector128.Min(minimum.GetLower(), minimum.GetUpper());
+                earliest = Math.Min(min128.GetElement(0), min128.GetElement(1));
+            }
+            else if (Vector.IsHardwareAccelerated && count >= Vector<long>.Count)
+            {
+                Vector<long> nowVector = new(now);
+                Vector<long> minimum = new(long.MaxValue);
+                int last = count - Vector<long>.Count;
+                for (; slot <= last; slot += Vector<long>.Count)
                 {
-                    if (deadlines[slot] <= now)
+                    Vector<long> block = new(deadlines, slot);
+                    if (Vector.LessThanOrEqualAny(block, nowVector))
                     {
-                        dispatched += PollSlot(slot, now, ref budget);
+                        for (int k = slot; k < slot + Vector<long>.Count; k++)
+                        {
+                            if (deadlines[k] <= now)
+                            {
+                                dispatched += PollSlot(k, now, ref budget);
+                            }
+                        }
+
+                        block = new Vector<long>(deadlines, slot);
                     }
 
-                    earliest = Math.Min(earliest, deadlines[slot]);
+                    minimum = Vector.Min(minimum, block);
                 }
+
+                for (int k = 0; k < Vector<long>.Count; k++)
+                {
+                    earliest = Math.Min(earliest, minimum[k]);
+                }
+            }
+
+            for (; slot < count; slot++)
+            {
+                if (deadlines[slot] <= now)
+                {
+                    dispatched += PollSlot(slot, now, ref budget);
+                }
+
+                earliest = Math.Min(earliest, deadlines[slot]);
             }
 
             scanned = true;
@@ -608,6 +701,11 @@ public sealed partial class QuiclyServer
             return dispatched; // released by a handler (a shutdown from inside an event)
         }
 
+        if (_shardCount > 1 && Volatile.Read(ref _peerShard[slot]) != 0)
+        {
+            return dispatched; // PeerAdmitted already reassigned this peer to a non-zero shard
+        }
+
         if (peer.State == PeerState.Closed)
         {
             FinalizeSlot(slot, peer);
@@ -625,6 +723,19 @@ public sealed partial class QuiclyServer
             MarkWork(slot, notify: false);
         }
 
+        if (info.PendingAutoShard)
+        {
+            info.PendingAutoShard = false;
+            if (_shardCount > 1 && Volatile.Read(ref _peerShard[slot]) == 0)
+            {
+                int autoShard = (int)((uint)Interlocked.Increment(ref _autoShardCursor) % (uint)_shardCount);
+                if (autoShard != 0)
+                {
+                    AssignPeerShard(peer, autoShard);
+                }
+            }
+        }
+
         return dispatched;
     }
 
@@ -632,13 +743,44 @@ public sealed partial class QuiclyServer
     private void UpdateDeadlines(int slot, QuiclyPeer peer)
     {
         long deadline = peer.NextPollDeadlineMicros;
+        long flush = peer.NextFlushDeadlineMicros;
+
+        if (_shards is { } shards)
+        {
+            if (Volatile.Read(ref _peerShard[slot]) != 0)
+            {
+                return;
+            }
+
+            ShardLane lane0 = shards[0];
+            int idx = _slotDenseIdx![slot];
+            if ((uint)idx < (uint)lane0.Owner.DenseCount && lane0.DenseSlots[idx] == slot)
+            {
+                lane0.DenseDeadlines[idx] = deadline;
+                lane0.DenseFlushDeadlines[idx] = flush;
+            }
+
+            if (deadline < _earliestDeadline)
+            {
+                _earliestDeadline = deadline;
+                lane0.Owner.EarliestDeadline = deadline;
+            }
+
+            if (flush < _earliestFlushDeadline)
+            {
+                _earliestFlushDeadline = flush;
+                lane0.Owner.EarliestFlushDeadline = flush;
+            }
+
+            return;
+        }
+
         _deadlines[slot] = deadline;
         if (deadline < _earliestDeadline)
         {
             _earliestDeadline = deadline;
         }
 
-        long flush = peer.NextFlushDeadlineMicros;
         _flushDeadlines[slot] = flush;
         if (flush < _earliestFlushDeadline)
         {

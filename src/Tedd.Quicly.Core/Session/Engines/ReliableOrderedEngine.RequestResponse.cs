@@ -159,6 +159,8 @@ internal sealed unsafe partial class ReliableOrderedEngine
         return false;
     }
 
+    internal bool HasPendingRequests => _requestCount != 0;
+
     /// <inheritdoc/>
     /// <remarks>
     /// The request timeouts of PROTOCOL.md §4.3, processed in every Poll and Flush. The published deadline is always in the

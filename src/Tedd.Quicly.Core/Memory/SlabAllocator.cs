@@ -94,6 +94,7 @@ public sealed unsafe class SlabAllocator : IDisposable
     private readonly SizeClassDefinition[] _definitions;
     private readonly bool _validateLeases;
     private readonly int _shardMask;
+    private int[] _blockSizes;
     private SizeClass[] _classes;
     private bool _disposed;
 
@@ -108,12 +109,14 @@ public sealed unsafe class SlabAllocator : IDisposable
         _validateLeases = options.ValidateLeases;
         int shardCount = options.FreeListShards;
         _shardMask = shardCount - 1;
+        _blockSizes = new int[_definitions.Length];
         _classes = new SizeClass[_definitions.Length];
         try
         {
             for (int ci = 0; ci < _definitions.Length; ci++)
             {
                 SizeClassDefinition def = _definitions[ci];
+                _blockSizes[ci] = def.BlockSize;
                 ref SizeClass c = ref _classes[ci];
                 c.BlockSize = def.BlockSize;
                 c.BlockCount = def.BlockCount;
@@ -193,16 +196,42 @@ public sealed unsafe class SlabAllocator : IDisposable
     /// </returns>
     /// <exception cref="ArgumentOutOfRangeException"><paramref name="minimumLength"/> is negative.</exception>
     /// <exception cref="ObjectDisposedException">The allocator has been disposed.</exception>
-    public bool TryRent(int minimumLength, out BufferLease lease)
+    public bool TryRent(int minimumLength, out BufferLease lease) =>
+        TryRentWithPointer(minimumLength, out lease, out _);
+
+    /// <summary>
+    /// Rents the smallest block that holds at least <paramref name="minimumLength"/> bytes and returns its native
+    /// pointer directly without a second <see cref="ResolveClass"/> lookup.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal bool TryRentWithPointer(int minimumLength, out BufferLease lease, out byte* pointer)
     {
         ArgumentOutOfRangeException.ThrowIfNegative(minimumLength);
-        SizeClass[] classes = _classes;
-        for (int ci = 0; ci < classes.Length; ci++)
+        int[] blockSizes = _blockSizes;
+        uint count = (uint)blockSizes.Length;
+        if (count != 0)
         {
-            if (classes[ci].BlockSize >= minimumLength)
-                return TryRentFromClass(classes, ci, out lease);
+            ref int sizesRef = ref MemoryMarshal.GetArrayDataReference(blockSizes);
+            nuint ci = 0;
+            if (minimumLength > sizesRef)
+            {
+                ci = 1;
+                while (ci < count && minimumLength > Unsafe.Add(ref sizesRef, ci))
+                {
+                    ci++;
+                }
+
+                if (ci == count)
+                {
+                    pointer = null;
+                    return RentTooLarge(out lease);
+                }
+            }
+
+            return TryRentFromClass(ref Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(_classes), ci), (int)ci, out lease, out pointer);
         }
 
+        pointer = null;
         return RentTooLarge(out lease);
     }
 
@@ -211,28 +240,27 @@ public sealed unsafe class SlabAllocator : IDisposable
     /// JIT keeps everything in registers. A failed CAS or an empty shard goes to <see cref="TryRentSlow"/>.
     /// </summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private bool TryRentFromClass(SizeClass[] classes, int ci, out BufferLease lease)
+    private bool TryRentFromClass(ref SizeClass c, int ci, out BufferLease lease, out byte* pointer)
     {
-        ref SizeClass c = ref classes[ci];
         int s = CurrentShardSlot() & _shardMask;
-        ShardHeader* shard = c.Shards + s;
+        ShardHeader* shard = c.Shards + (nuint)(uint)s;
         BlockMeta* blocks = c.Blocks;
 
         long head = Volatile.Read(ref shard->Head);
         int index = (int)head;
         if (index >= 0)
         {
-            int next = blocks[index].Next;
+            int next = blocks[(nuint)(uint)index].Next;
             long newHead = (long)((((ulong)head + TagIncrement) & TagMask) | (uint)next);
             if (Interlocked.CompareExchange(ref shard->Head, newHead, head) == head)
-                return CompleteRent(ref c, ci, s, shard, blocks + index, index, out lease);
+                return CompleteRent(ref c, ci, s, shard, blocks + (nuint)(uint)index, index, out lease, out pointer);
         }
 
-        return TryRentSlow(ref c, ci, s, out lease);
+        return TryRentSlow(ref c, ci, s, out lease, out pointer);
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private bool CompleteRent(ref SizeClass c, int ci, int s, ShardHeader* shard, BlockMeta* block, int index, out BufferLease lease)
+    private bool CompleteRent(ref SizeClass c, int ci, int s, ShardHeader* shard, BlockMeta* block, int index, out BufferLease lease, out byte* pointer)
     {
         ushort generation = (ushort)(block->Generation + 1);
         block->Generation = generation;
@@ -244,28 +272,38 @@ public sealed unsafe class SlabAllocator : IDisposable
             RaisePeak(shard, rented);
 
         int blockSize = c.BlockSize;
-        lease = new BufferLease((byte)ci, (byte)s, generation, index, index * blockSize, blockSize);
+        int offset = index * blockSize;
+        pointer = c.Base + (nuint)(uint)offset;
+        lease = new BufferLease((byte)ci, (byte)s, generation, index, offset, blockSize);
         return true;
     }
 
-    /// <summary>Slow path: retry the own shard with back-off, then steal from the other shards in order.</summary>
+    /// <summary>Slow path: retry the own shard with back-off, then steal from other shards in order (migrating the thread's shard hint when stealing from a shard that still has blocks).</summary>
     [MethodImpl(MethodImplOptions.NoInlining)]
-    private bool TryRentSlow(ref SizeClass c, int ci, int start, out BufferLease lease)
+    private bool TryRentSlow(ref SizeClass c, int ci, int start, out BufferLease lease, out byte* pointer)
     {
         int mask = _shardMask;
         BlockMeta* blocks = c.Blocks;
         for (int n = 0; n <= mask; n++)
         {
             int s = (start + n) & mask;
-            ShardHeader* shard = c.Shards + s;
-            if (TryPop(shard, blocks, out int index))
-                return CompleteRent(ref c, ci, s, shard, blocks + index, index, out lease);
+            ShardHeader* shard = c.Shards + (nuint)(uint)s;
+            if (TryPop(shard, blocks, out int index, out bool hasMore))
+            {
+                if (n != 0 && hasMore)
+                {
+                    t_shardSlot = s == 0 ? (mask + 1) : s;
+                }
+
+                return CompleteRent(ref c, ci, s, shard, blocks + (nuint)(uint)index, index, out lease, out pointer);
+            }
         }
 
+        pointer = null;
         return RentExhausted(c.Header, out lease);
     }
 
-    private static bool TryPop(ShardHeader* shard, BlockMeta* blocks, out int index)
+    private static bool TryPop(ShardHeader* shard, BlockMeta* blocks, out int index, out bool hasMore)
     {
         long head = Volatile.Read(ref shard->Head);
         int backoff = 1;
@@ -273,13 +311,19 @@ public sealed unsafe class SlabAllocator : IDisposable
         {
             index = (int)head;
             if (index < 0)
+            {
+                hasMore = false;
                 return false;
+            }
 
-            int next = blocks[index].Next;
+            int next = blocks[(nuint)(uint)index].Next;
             long newHead = (long)((((ulong)head + TagIncrement) & TagMask) | (uint)next);
             long seen = Interlocked.CompareExchange(ref shard->Head, newHead, head);
             if (seen == head)
+            {
+                hasMore = next >= 0;
                 return true;
+            }
             head = seen;
             Backoff(ref backoff);
         }
@@ -365,8 +409,8 @@ public sealed unsafe class SlabAllocator : IDisposable
     {
         ref SizeClass c = ref ResolveClass(in lease);
         int index = lease.BlockIndex;
-        BlockMeta* block = c.Blocks + index;
-        ShardHeader* shard = c.Shards + lease.Shard;
+        BlockMeta* block = c.Blocks + (nuint)(uint)index;
+        ShardHeader* shard = c.Shards + (nuint)lease.Shard;
 
         if (_validateLeases)
         {
@@ -399,18 +443,33 @@ public sealed unsafe class SlabAllocator : IDisposable
     /// <exception cref="ObjectDisposedException">The allocator has been disposed.</exception>
     public void ReturnMany(ReadOnlySpan<BufferLease> leases)
     {
+        ref BufferLease leasesRef = ref MemoryMarshal.GetReference(leases);
+        int len = leases.Length;
         int i = 0;
-        while (i < leases.Length)
+        while (i < len)
         {
-            ref readonly BufferLease first = ref leases[i];
+            ref readonly BufferLease first = ref Unsafe.Add(ref leasesRef, (nuint)(uint)i);
             ref SizeClass c = ref ResolveClass(in first);
             int ci = first.ClassIndex;
             int s = first.Shard;
+            uint blockCount = (uint)c.BlockCount;
+            int blockSize = c.BlockSize;
+            uint maxOffset = (uint)c.MaxOffset;
             BlockMeta* blocks = c.Blocks;
             int end = i + 1;
-            while (end < leases.Length && leases[end].ClassIndex == ci && leases[end].Shard == s)
+            while (end < len)
             {
-                ResolveClass(in leases[end]);
+                ref readonly BufferLease cur = ref Unsafe.Add(ref leasesRef, (nuint)(uint)end);
+                if (cur.ClassIndex != ci || cur.Shard != s)
+                {
+                    break;
+                }
+
+                if ((uint)cur.BlockIndex >= blockCount || cur.Length != blockSize || (uint)cur.Offset > maxOffset)
+                {
+                    ThrowInvalidLease(in cur);
+                }
+
                 end++;
             }
 
@@ -424,15 +483,15 @@ public sealed unsafe class SlabAllocator : IDisposable
             int last = top;
             for (int k = i + 1; k < end; k++)
             {
-                int index = leases[k].BlockIndex;
-                blocks[last].Next = index;
+                int index = Unsafe.Add(ref leasesRef, (nuint)(uint)k).BlockIndex;
+                blocks[(nuint)(uint)last].Next = index;
                 last = index;
             }
 
-            ShardHeader* shard = c.Shards + s;
+            ShardHeader* shard = c.Shards + (nuint)(uint)s;
             Interlocked.Add(ref shard->Rented, i - end);
             long head = Volatile.Read(ref shard->Head);
-            BlockMeta* tail = blocks + last;
+            BlockMeta* tail = blocks + (nuint)(uint)last;
             tail->Next = (int)head;
             long newHead = (long)((((ulong)head + TagIncrement) & TagMask) | (uint)top);
             long seen = Interlocked.CompareExchange(ref shard->Head, newHead, head);
@@ -584,6 +643,7 @@ public sealed unsafe class SlabAllocator : IDisposable
         _disposed = true;
         SizeClass[] classes = _classes;
         _classes = [];
+        _blockSizes = [];
         FreeNative(classes);
         GC.SuppressFinalize(this);
     }

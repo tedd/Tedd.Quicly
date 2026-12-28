@@ -116,6 +116,7 @@ public sealed unsafe partial class QuiclyPeer : IDisposable
 
         _sink = new Sink(this);
         _core = new PeerCore(this, role, table, options);
+        _receiveReturnByteThreshold = Math.Max(64, _core.ReceiveBudgetBytes >> 2);
         _handlers = new MessageHandler?[_core.ChannelCount];
         _credited = _core.Credit.EnabledChannels;
         // Built here, never inside Poll: the drain queues are native memory sized once (ARCHITECTURE.md §3).
@@ -153,6 +154,8 @@ public sealed unsafe partial class QuiclyPeer : IDisposable
 
         _latest = _core.GetEngine(ChannelMode.ReliableLatest) as ReliableLatestEngine;
         _bulk = _core.GetEngine(ChannelMode.Bulk) as BulkEngine;
+        _ordered = _core.GetEngine(ChannelMode.ReliableOrdered) as ReliableOrderedEngine;
+        _customEngines = options.EngineFactory is not null;
         _passEngines = _latest is not null || _bulk is not null;
     }
 
@@ -306,6 +309,11 @@ public sealed unsafe partial class QuiclyPeer : IDisposable
         if (_disposed)
         {
             return;
+        }
+
+        if (_receiveReturnCount != 0)
+        {
+            FlushReceiveReturnBatch();
         }
 
         ITransport? transport = _transport;
@@ -497,6 +505,11 @@ public sealed unsafe partial class QuiclyPeer : IDisposable
         }
 
         _disposed = true;
+        if (_receiveReturnCount != 0)
+        {
+            FlushReceiveReturnBatch();
+        }
+
         FailWaitersOnDispose();
         FinishEnginesOnDispose();
         ITransport? transport = _transport;

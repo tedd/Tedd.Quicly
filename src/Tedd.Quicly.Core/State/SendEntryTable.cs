@@ -173,6 +173,7 @@ public sealed unsafe class SendEntryTable : IDisposable
         e->Channel = 0;
         e->Flags = SendEntryFlags.None;
         e->HeaderLength = 0;
+        e->InternalFlags = 0;
         e->Header = default;
         e->Payload = default;
         e->Aux0 = 0;
@@ -189,6 +190,50 @@ public sealed unsafe class SendEntryTable : IDisposable
         PinHandles[s] = 0;
 
         // Generation and state change together, last: a reader that sees Filling sees the new generation.
+        Volatile.Write(ref *(long*)e, Word(generation, SendEntryState.Filling));
+        return true;
+    }
+
+    /// <summary>
+    /// Fast internal allocation path for <see cref="Session.PeerCore.TryAllocateEntry"/>: resets the hot 64-byte
+    /// <see cref="SendEntry"/> line, <see cref="Contexts"/>, and <see cref="Deadlines"/> without dirtying cold
+    /// side-table arrays (<see cref="Leases"/>, <see cref="Keys"/>, <see cref="Sequences"/>, <see cref="Next"/>,
+    /// <see cref="BatchHead"/>/<see cref="BatchCount"/> for non-containers, and managed <see cref="PinHandles"/>)
+    /// whose validity is governed by <see cref="SendEntry.Flags"/>, <see cref="SendEntry.InternalFlags"/>, or
+    /// explicit writer initialization prior to read.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal bool TryAllocateForPeer(ushort channel, SendEntryFlags flags, out int slot)
+    {
+        if (_freeCount == 0)
+        {
+            slot = -1;
+            return false;
+        }
+
+        int s = _freeStack.Pointer[--_freeCount];
+        slot = s;
+        SendEntry* e = _entries.Pointer + s;
+        Debug.Assert(e->State == (int)SendEntryState.Free, "slot on the free list is not free");
+
+        uint generation = (e->Generation + 1) | 1;
+        e->Channel = channel;
+        e->Flags = flags;
+        e->HeaderLength = 0;
+        e->InternalFlags = 0;
+        e->Header = default;
+        e->Payload = default;
+        e->Aux0 = 0;
+        e->Aux1 = 0;
+
+        Contexts.Pointer[s] = ((ulong)generation << 32) | (uint)s;
+        Deadlines.Pointer[s] = 0;
+        if ((flags & SendEntryFlags.Container) != 0 || channel == 1)
+        {
+            BatchHead.Pointer[s] = -1;
+            BatchCount.Pointer[s] = 0;
+        }
+
         Volatile.Write(ref *(long*)e, Word(generation, SendEntryState.Filling));
         return true;
     }

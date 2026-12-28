@@ -1237,9 +1237,13 @@ internal sealed unsafe class PeerCore : IDisposable
     /// <param name="length">Bytes needed.</param>
     /// <param name="lease">The lease, or empty.</param>
     /// <returns><see langword="false"/> when the budget or the pool is exhausted.</returns>
-    public bool TryRentSend(int length, out BufferLease lease)
+    public bool TryRentSend(int length, out BufferLease lease) =>
+        TryRentSendWithPointer(length, out lease, out _);
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal bool TryRentSendWithPointer(int length, out BufferLease lease, out byte* pointer)
     {
-        if (!_allocator.TryRent(length, out lease))
+        if (!_allocator.TryRentWithPointer(length, out lease, out pointer))
         {
             return false;
         }
@@ -1251,6 +1255,7 @@ internal sealed unsafe class PeerCore : IDisposable
                 Interlocked.Add(ref _sendBytes, -lease.Length);
                 _allocator.Return(in lease);
                 lease = BufferLease.Empty;
+                pointer = null;
                 return false;
             }
 
@@ -1261,6 +1266,7 @@ internal sealed unsafe class PeerCore : IDisposable
         {
             _allocator.Return(in lease);
             lease = BufferLease.Empty;
+            pointer = null;
             return false;
         }
 
@@ -1307,6 +1313,19 @@ internal sealed unsafe class PeerCore : IDisposable
         }
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public void ReleaseSendBudgetBytes(long bytes)
+    {
+        if (_atomicSendBudget)
+        {
+            Interlocked.Add(ref _sendBytes, -bytes);
+        }
+        else
+        {
+            _sendBytes -= bytes;
+        }
+    }
+
     /// <summary>
     /// Returns the blocks of send leases whose budget <see cref="ReleaseSendBudget"/> already released, with one pool push
     /// per run of blocks of one class and shard (<see cref="SlabAllocator.ReturnMany"/>; the threads of
@@ -1322,9 +1341,13 @@ internal sealed unsafe class PeerCore : IDisposable
     /// <param name="length">Bytes needed.</param>
     /// <param name="lease">The lease, or empty.</param>
     /// <returns><see langword="false"/> when the budget or the pool is exhausted.</returns>
-    public bool TryRentReceive(int length, out BufferLease lease)
+    public bool TryRentReceive(int length, out BufferLease lease) =>
+        TryRentReceiveWithPointer(length, out lease, out _);
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal bool TryRentReceiveWithPointer(int length, out BufferLease lease, out byte* pointer)
     {
-        if (!_allocator.TryRent(length, out lease))
+        if (!_allocator.TryRentWithPointer(length, out lease, out pointer))
         {
             return false;
         }
@@ -1334,6 +1357,7 @@ internal sealed unsafe class PeerCore : IDisposable
             Interlocked.Add(ref _receiveBytes, -lease.Length);
             _allocator.Return(in lease);
             lease = BufferLease.Empty;
+            pointer = null;
             return false;
         }
 
@@ -1407,6 +1431,36 @@ internal sealed unsafe class PeerCore : IDisposable
 
         Interlocked.Add(ref _receiveBytes, -lease.Length);
         _allocator.Return(in lease);
+    }
+
+    /// <summary>
+    /// Returns a batch of non-empty receive leases in one budget update and one <see cref="SlabAllocator.ReturnMany"/>
+    /// call (game thread). <paramref name="totalBytes"/> must equal the sum of <see cref="BufferLease.Length"/>.
+    /// </summary>
+    public void ReturnReceiveMany(ReadOnlySpan<BufferLease> leases, long totalBytes)
+    {
+        Interlocked.Add(ref _receiveBytes, -totalBytes);
+        _allocator.ReturnMany(leases);
+    }
+
+    /// <summary>
+    /// Returns a batch of non-empty receive leases after the peer was disposed (shared allocator only).
+    /// </summary>
+    public void ReturnReceiveManyAfterDispose(ReadOnlySpan<BufferLease> leases)
+    {
+        if (_ownsAllocator || _allocator.IsDisposed || leases.IsEmpty)
+        {
+            return;
+        }
+
+        try
+        {
+            _allocator.ReturnMany(leases);
+        }
+        catch (ObjectDisposedException)
+        {
+            // The owner of the shared allocator disposed it between the check and the return: the blocks went with it.
+        }
     }
 
     /// <summary>
@@ -1750,20 +1804,9 @@ internal sealed unsafe class PeerCore : IDisposable
     /// <param name="flags">Initial flags.</param>
     /// <param name="slot">The slot, or -1.</param>
     /// <returns><see langword="false"/> when the table is full (answer <see cref="SendStatus.QueueFull"/>).</returns>
-    public bool TryAllocateEntry(ushort channel, SendEntryFlags flags, out int slot)
-    {
-        if (!Entries.TryAllocate(out slot))
-        {
-            return false;
-        }
-
-        ref SendEntry entry = ref Entries[slot];
-        entry.Channel = channel;
-        entry.Flags = flags;
-        _tokens[slot] = default;
-        _userContexts[slot] = 0;
-        return true;
-    }
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public bool TryAllocateEntry(ushort channel, SendEntryFlags flags, out int slot) =>
+        Entries.TryAllocateForPeer(channel, flags, out slot);
 
     /// <summary>
     /// Makes an entry tracked: allocates its <see cref="SendToken"/> and marks it <see cref="SendEntryFlags.Tracked"/>
@@ -1805,7 +1848,7 @@ internal sealed unsafe class PeerCore : IDisposable
         }
 
         int slot = _entryOfToken[token.Slot];
-        return slot >= 0 && Entries.GetState(slot) != SendEntryState.Free && _tokens[slot] == token ? slot : -1;
+        return slot >= 0 && Entries.GetState(slot) != SendEntryState.Free && (Entries[slot].Flags & SendEntryFlags.Tracked) != 0 && _tokens[slot] == token ? slot : -1;
     }
 
     /// <summary>Points the entry's payload segment at a send lease and gives the lease to the entry (released at completion).</summary>
@@ -1815,7 +1858,18 @@ internal sealed unsafe class PeerCore : IDisposable
     public void AttachLease(int slot, in BufferLease lease, int length)
     {
         Entries.Leases[slot] = lease;
-        Entries[slot].Payload = new TransportSegment(_allocator.GetPointer(in lease), length);
+        ref SendEntry entry = ref Entries[slot];
+        entry.InternalFlags |= SendEntry.InternalHasLease;
+        entry.Payload = new TransportSegment(_allocator.GetPointer(in lease), length);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal void AttachLeaseWithPointer(int slot, in BufferLease lease, byte* pointer, int length)
+    {
+        Entries.Leases[slot] = lease;
+        ref SendEntry entry = ref Entries[slot];
+        entry.InternalFlags |= SendEntry.InternalHasLease;
+        entry.Payload = new TransportSegment(pointer, length);
     }
 
     /// <summary>Points the entry's payload segment at caller memory (pinned or native; valid until the completion).</summary>
@@ -1839,6 +1893,7 @@ internal sealed unsafe class PeerCore : IDisposable
         table.Retain(in lease);
         _sharedTables[slot] = table;
         _sharedLeases[slot] = lease;
+        Entries[slot].InternalFlags |= SendEntry.InternalHasShared;
     }
 
     /// <summary>
@@ -1978,20 +2033,66 @@ internal sealed unsafe class PeerCore : IDisposable
     /// <param name="slot">The entry.</param>
     public void ReleasePayload(int slot)
     {
-        BufferLease lease = Entries.Leases[slot];
-        if (!lease.IsEmpty)
+        SendEntry* entry = Entries.Entries.Pointer + slot;
+        byte internalFlags = entry->InternalFlags;
+        if ((internalFlags & SendEntry.InternalHasLease) != 0)
         {
-            Entries.Leases[slot] = BufferLease.Empty;
-            ReturnSend(in lease);
+            entry->InternalFlags = (byte)(internalFlags & ~SendEntry.InternalHasLease);
+            ReturnSend(in Entries.Leases.Pointer[slot]);
         }
 
         nint pin = Entries.PinHandles[slot];
         if (pin != 0)
         {
-            Entries.PinHandles[slot] = 0;
-            GCHandle.FromIntPtr(pin).Free();
+            ReleasePinSlow(slot, entry, pin);
         }
 
+        if ((internalFlags & SendEntry.InternalHasShared) != 0)
+        {
+            ReleaseSharedSlow(slot, entry);
+        }
+    }
+
+    /// <summary>
+    /// Fast release for entries committed through <see cref="EnginePayload.Commit"/> whose send lease (if any) has
+    /// already been detached into a batched <c>ReturnMany</c> run: checks only the already-hot <see cref="SendEntry"/>
+    /// flags and touches cold <see cref="SendEntryTable.PinHandles"/> / <c>_sharedTables</c> arrays only when set.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    internal void ReleaseCommittedNonLeasePayload(int slot)
+    {
+        SendEntry* entry = Entries.Entries.Pointer + slot;
+        if ((entry->Flags & SendEntryFlags.Pinned) != 0)
+        {
+            nint pin = Entries.PinHandles[slot];
+            if (pin != 0)
+            {
+                ReleasePinSlow(slot, entry, pin);
+            }
+            else
+            {
+                entry->Flags &= ~SendEntryFlags.Pinned;
+            }
+        }
+
+        if ((entry->InternalFlags & SendEntry.InternalHasShared) != 0)
+        {
+            ReleaseSharedSlow(slot, entry);
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private void ReleasePinSlow(int slot, SendEntry* entry, nint pin)
+    {
+        Entries.PinHandles[slot] = 0;
+        entry->Flags &= ~SendEntryFlags.Pinned;
+        GCHandle.FromIntPtr(pin).Free();
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private void ReleaseSharedSlow(int slot, SendEntry* entry)
+    {
+        entry->InternalFlags &= unchecked((byte)~SendEntry.InternalHasShared);
         SharedLeaseTable? shared = _sharedTables[slot];
         if (shared is not null)
         {

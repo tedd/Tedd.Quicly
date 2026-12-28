@@ -712,9 +712,8 @@ internal sealed unsafe partial class ReliableOrderedEngine : ChannelEngine
         bool coalesced = false;
         BufferLease coalescedLease = BufferLease.Empty;
         int submittedSegments = used;
-        if (canCoalesce && members >= 2 && bytes <= 4096 && _core.TryRentSend((int)bytes, out coalescedLease))
+        if (canCoalesce && members >= 2 && bytes <= 4096 && _core.TryRentSendWithPointer((int)bytes, out coalescedLease, out byte* dst))
         {
-            byte* dst = _core.GetPointer(in coalescedLease);
             int offset = 0;
             for (int seg = 0; seg < used; seg++)
             {
@@ -729,7 +728,7 @@ internal sealed unsafe partial class ReliableOrderedEngine : ChannelEngine
 
             segments[0] = new TransportSegment(dst, offset);
             submittedSegments = 1;
-            _core.AttachLease(carrier, in coalescedLease, offset);
+            _core.AttachLeaseWithPointer(carrier, in coalescedLease, dst, offset);
             coalesced = true;
         }
 
@@ -780,15 +779,8 @@ internal sealed unsafe partial class ReliableOrderedEngine : ChannelEngine
 
         if (coalesced)
         {
-            // Bytes are now owned by the single carrier slab lease; release all member entries & slabs immediately.
-            int m = first;
-            while (m >= 0)
-            {
-                int next = links[m];
-                entries[m].Aux1 = Finished;
-                _core.CompleteEntry(m, DeliveryStatus.Delivered);
-                m = next;
-            }
+            // Bytes are now owned by the single carrier slab lease; release all member entries & slabs in batched ReturnMany runs.
+            CompleteCoalescedMembers(first);
         }
 
         send.InFlightCount += members;
@@ -808,6 +800,62 @@ internal sealed unsafe partial class ReliableOrderedEngine : ChannelEngine
         peerCounters.StreamSends++;
         peerCounters.StreamBytesSent += bytes;
         return true;
+    }
+
+    [ThreadStatic]
+    private static BufferLease[]? t_coalescedReturnBatch;
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static BufferLease[] AllocateCoalescedReturnBatch() => t_coalescedReturnBatch = new BufferLease[32];
+
+    private void CompleteCoalescedMembers(int first)
+    {
+        SendEntryTable entries = _core.Entries;
+        SendEntry* entryPtr = entries.Entries.Pointer;
+        int* links = entries.Next.Pointer;
+        BufferLease* leases = entries.Leases.Pointer;
+        BufferLease[] batch = t_coalescedReturnBatch ?? AllocateCoalescedReturnBatch();
+        ref BufferLease batchRef = ref MemoryMarshal.GetArrayDataReference(batch);
+        int batchCount = 0;
+        long batchBytes = 0;
+        int m = first;
+        while (m >= 0)
+        {
+            int next = links[m];
+            SendEntry* entry = entryPtr + m;
+            entry->Aux1 = Finished;
+            byte internalFlags = entry->InternalFlags;
+            if ((internalFlags & SendEntry.InternalHasLease) != 0)
+            {
+                entry->InternalFlags = (byte)(internalFlags & ~SendEntry.InternalHasLease);
+                BufferLease lease = leases[m];
+                Unsafe.Add(ref batchRef, (nuint)(uint)batchCount) = lease;
+                batchCount++;
+                batchBytes += lease.Length;
+                if (batchCount == 32)
+                {
+                    _core.ReleaseSendBudgetBytes(batchBytes);
+                    _core.ReturnSendBlocks(batch.AsSpan(0, 32));
+                    batchCount = 0;
+                    batchBytes = 0;
+                }
+            }
+
+            if (((internalFlags & SendEntry.InternalHasShared) | (byte)(entry->Flags & SendEntryFlags.Pinned)) != 0)
+            {
+                _core.ReleaseCommittedNonLeasePayload(m);
+            }
+
+            // Coalesced members are always untracked and still in SendEntryState.Filling (only the carrier was published).
+            entries.Discard(m);
+            m = next;
+        }
+
+        if (batchCount != 0)
+        {
+            _core.ReleaseSendBudgetBytes(batchBytes);
+            _core.ReturnSendBlocks(batch.AsSpan(0, batchCount));
+        }
     }
 
     private bool TryOpenStream(int local, ref OrderedSendState send, ChannelDefinition channel, int credit)
@@ -1215,14 +1263,14 @@ internal sealed unsafe partial class ReliableOrderedEngine : ChannelEngine
         BufferLease lease = BufferLease.Empty;
         if (length > 0)
         {
-            if (!_core.TryRentReceive(staging, out lease))
+            if (!_core.TryRentReceiveWithPointer(staging, out lease, out byte* dst))
             {
                 _core.CancelReservation();
                 message.PendLength = staging;
                 return StreamConsume.Pend;
             }
 
-            message.Chunk.CopyTo(new Span<byte>(_core.GetPointer(in lease), length));
+            message.Chunk.CopyTo(new Span<byte>(dst, length));
         }
 
         if (credited)

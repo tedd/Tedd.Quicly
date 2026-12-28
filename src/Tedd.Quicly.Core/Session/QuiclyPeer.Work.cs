@@ -15,6 +15,12 @@ public sealed unsafe partial class QuiclyPeer
     /// <summary>The Bulk engine, whose work for its next pass (control frames, stream notices, progress owed, started and cancelled transfers) is part of <see cref="HasPendingWork"/>; null without such a channel.</summary>
     private readonly BulkEngine? _bulk;
 
+    /// <summary>The ReliableOrdered engine (owns RequestResponse timeouts); null without such a channel.</summary>
+    private readonly ReliableOrderedEngine? _ordered;
+
+    /// <summary>True when a custom <see cref="PeerOptions.EngineFactory"/> may override <see cref="ChannelEngine.RunPollDeadlines"/>.</summary>
+    private readonly bool _customEngines;
+
     /// <summary>The table has a ReliableLatest or Bulk channel: a Poll brings the flush deadline forward for their pass work.</summary>
     private readonly bool _passEngines;
 

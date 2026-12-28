@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using Tedd.Quicly.Core.Memory;
 using Tedd.Quicly.Core.Primitives;
 using Tedd.Quicly.Core.Session.Engines;
@@ -13,7 +14,19 @@ namespace Tedd.Quicly.Core.Session;
 // Release, Retain and handler registration (docs/design/session-layer.md §4.4).
 public sealed unsafe partial class QuiclyPeer
 {
+    private const int ReceiveReturnBatchSize = 32;
+
+    [ThreadStatic]
+    private static BufferLease[]? t_receiveReturnBatch;
+
+    [ThreadStatic]
+    private static bool t_receiveReturnBatchInUse;
+
+    [ThreadStatic]
+    private static BufferLease[]? t_releaseBatch;
+
     private readonly MessageHandler?[] _handlers;
+    private readonly long _receiveReturnByteThreshold;
 
     /// <summary>
     /// Per dense channel: a reliable stream channel that compresses. Its message waits in <see cref="Drain"/> for the
@@ -26,6 +39,9 @@ public sealed unsafe partial class QuiclyPeer
     private ReceiveHeader _dispatchHeader;
     private BufferLease _dispatchLease;
     private byte* _dispatchData;
+    private BufferLease[]? _receiveReturnBatch;
+    private int _receiveReturnCount;
+    private long _receiveReturnBytes;
     private bool _dispatching;
     private bool _dispatchRetained;
     private bool _inPoll;
@@ -101,7 +117,9 @@ public sealed unsafe partial class QuiclyPeer
         return PollAt(_clock.NowMicros, maxItems);
     }
 
-    // Why: [ALG-01] Allow QuiclyServer to share its per-pass monotonic timestamp across PollShard/PollAll peers.
+    // Why: [ALG-01][JIT-03b] Allow QuiclyServer to share its per-pass monotonic timestamp across PollShard/PollAll peers
+    // while keeping PollShardMarked compact in L1I/uop-cache and avoiding empty calls / unconditional atomics.
+    [MethodImpl(MethodImplOptions.NoInlining)]
     internal int PollAt(long now, int maxItems = int.MaxValue)
     {
         if (_closedRaised || _inPoll)
@@ -124,21 +142,40 @@ public sealed unsafe partial class QuiclyPeer
         {
             _core.NotePass(now);
             DrainCompletionsMarking(); // a completion that reaches an engine here is the next Flush's to follow up
-            bool immediate = DrainForeignSends();
-            RetrySendWaiters();
-            if (immediate && _state == PeerState.Connected)
+            if (_front is not null && (_hasHeldForeign || !_front.IsEmpty))
             {
-                // An Immediate send from another thread: its scheduler pass runs here, on the game thread.
-                FlushImmediate();
+                bool immediate = DrainForeignSends();
+                if (_sendWaiters.Count != 0)
+                {
+                    RetrySendWaiters();
+                }
+
+                if (immediate && _state == PeerState.Connected)
+                {
+                    // An Immediate send from another thread: its scheduler pass runs here, on the game thread.
+                    FlushImmediate();
+                }
+            }
+            else if (_sendWaiters.Count != 0)
+            {
+                RetrySendWaiters();
             }
 
             ProcessSignals(now);
 
             // A bulk object's next range starts here: BeginBulkSendAsync is the game thread's, while the range that just
             // finished completed on the thread pool and only raised the work signal that brought the host back.
-            PumpBulkObjects();
+            if (_bulkObjects is not null)
+            {
+                PumpBulkObjects();
+            }
+
             long next = RunTimers(now);
-            RaiseTransitions(holdClosed: true);
+            if (_transitionCount != 0)
+            {
+                RaiseTransitions(holdClosed: true);
+            }
+
             if (_disposed)
             {
                 return 0;
@@ -153,13 +190,21 @@ public sealed unsafe partial class QuiclyPeer
                 }
             }
 
-            ResumePendedStreams();
-            ResumeCreditPended();
+            if (_core.RetiredPendedStreams is not null || !_core.PendedStreams.IsEmpty)
+            {
+                ResumePendedStreams();
+            }
+
+            if (_core.Credit.NeedsResume(_transport))
+            {
+                ResumeCreditPended();
+            }
+
             if (_state == PeerState.Closed)
             {
                 FinishClosed();
             }
-            else
+            else if (_transitionCount != 0)
             {
                 RaiseTransitions(holdClosed: false);
             }
@@ -236,6 +281,11 @@ public sealed unsafe partial class QuiclyPeer
         if (_closedRaised || into.IsEmpty || _state is PeerState.Connecting or PeerState.Handshaking)
         {
             return 0;
+        }
+
+        if (_receiveReturnCount != 0)
+        {
+            FlushReceiveReturnBatch();
         }
 
         long now = _clock.NowMicros;
@@ -367,19 +417,83 @@ public sealed unsafe partial class QuiclyPeer
     /// <param name="messages">Messages from <see cref="Drain"/>.</param>
     public void Release(ReadOnlySpan<ReceivedMessage> messages)
     {
-        if (_disposed)
+        if (messages.Length <= 1)
         {
-            for (int i = 0; i < messages.Length; i++)
+            if (messages.Length == 1)
             {
-                _core.ReturnReceiveAfterDispose(in messages[i].Lease);
+                if (_disposed)
+                {
+                    _core.ReturnReceiveAfterDispose(in messages[0].Lease);
+                }
+                else
+                {
+                    _core.ReturnReceive(in messages[0].Lease);
+                }
             }
 
             return;
         }
 
+        BufferLease[] batch = t_releaseBatch ??= new BufferLease[ReceiveReturnBatchSize];
+        int count = 0;
+        long bytes = 0;
+        bool disposed = _disposed;
         for (int i = 0; i < messages.Length; i++)
         {
-            _core.ReturnReceive(in messages[i].Lease);
+            BufferLease lease = messages[i].Lease;
+            if (lease.IsEmpty)
+            {
+                continue;
+            }
+
+            batch[count++] = lease;
+            bytes += lease.Length;
+            if (count == ReceiveReturnBatchSize)
+            {
+                SortReturnBatch(batch, ReceiveReturnBatchSize);
+                if (disposed)
+                {
+                    _core.ReturnReceiveManyAfterDispose(batch.AsSpan(0, ReceiveReturnBatchSize));
+                }
+                else
+                {
+                    _core.ReturnReceiveMany(batch.AsSpan(0, ReceiveReturnBatchSize), bytes);
+                }
+
+                count = 0;
+                bytes = 0;
+            }
+        }
+
+        if (count != 0)
+        {
+            if (count == 1)
+            {
+                if (disposed)
+                {
+                    _core.ReturnReceiveAfterDispose(in batch[0]);
+                }
+                else
+                {
+                    _core.ReturnReceive(in batch[0]);
+                }
+            }
+            else
+            {
+                if (count > 2)
+                {
+                    SortReturnBatch(batch, count);
+                }
+
+                if (disposed)
+                {
+                    _core.ReturnReceiveManyAfterDispose(batch.AsSpan(0, count));
+                }
+                else
+                {
+                    _core.ReturnReceiveMany(batch.AsSpan(0, count), bytes);
+                }
+            }
         }
     }
 
@@ -504,58 +618,101 @@ public sealed unsafe partial class QuiclyPeer
 
     private int DispatchReceived(int maxItems, long now)
     {
-        int dispatched = 0;
-
         // A new pass: whatever an unreliable channel without a handler still has queued was not drained since the last
         // one, and is backlog from here on (bounded, evicted oldest first).
         _queues.BeginPass(_core);
         DemoteUndrainedChannels();
-        if (_queues.QueuedHandled > 0)
-        {
-            dispatched = DispatchQueued(maxItems, now);
-        }
-
-        // A held message whose channel has a handler is a dispatch and waits for room in maxItems; any other is only
-        // moved to its queue, and is retried whatever the limit — a Poll(0) must not keep the ring closed.
-        if (_hasHeld && !_disposed && (dispatched < maxItems || !HasHandler(_held.Channel)))
-        {
-            ReceiveEntry held = _held;
-            _hasHeld = false;
-            if (!Route(ref held, now, ref dispatched, mayHold: false))
-            {
-                // Still no room for it: the ring stays closed (the loop below is guarded by the held slot), but the
-                // mailboxes do not pass through the ring and are dispatched all the same. Returning here would stop
-                // every coalescing and ReliableLatest handler for as long as the hold lasts — while the transport
-                // thread keeps acknowledging those values to the sender. A channel of a replaced engine gets here
-                // (it takes no receive credit, so nothing keeps it within the pool), and an unreliable one the
-                // application drained since the last pass began: its Drain is about to take the message. An
-                // unreliable message of a channel nobody drained is queued by evicting backlog, or dropped (mayHold
-                // is false). A reliable channel with credit does not get here: it always has a node.
-                _held = held;
-                _hasHeld = true;
-            }
-        }
 
         SpscRing<ReceiveEntry> ring = _core.ReceiveRing;
-        while (dispatched < maxItems && !_disposed && !_hasHeld && ring.TryDequeue(out ReceiveEntry entry))
+        ReadOnlySpan<ReceiveMailbox> boxes = _core.Mailboxes;
+        if (_queues.QueuedHandled == 0 && !_hasHeld && ring.IsEmpty && boxes.IsEmpty)
         {
-            if (!Route(ref entry, now, ref dispatched, mayHold: true))
+            SettleDueCreditLimits();
+            return 0;
+        }
+
+        return DispatchReceivedNonEmpty(maxItems, now, ring, boxes);
+    }
+
+    private int DispatchReceivedNonEmpty(int maxItems, long now, SpscRing<ReceiveEntry> ring, ReadOnlySpan<ReceiveMailbox> boxes)
+    {
+        int dispatched = 0;
+        bool ownsBatch = !t_receiveReturnBatchInUse;
+        if (ownsBatch)
+        {
+            t_receiveReturnBatchInUse = true;
+            _receiveReturnBatch = t_receiveReturnBatch ?? AllocateReceiveReturnBatch();
+            _receiveReturnCount = 0;
+            _receiveReturnBytes = 0;
+        }
+        else
+        {
+            _receiveReturnBatch = null;
+        }
+
+        try
+        {
+            if (_queues.QueuedHandled > 0)
             {
-                _held = entry;
-                _hasHeld = true;
+                dispatched = DispatchQueued(maxItems, now);
+            }
+
+            // A held message whose channel has a handler is a dispatch and waits for room in maxItems; any other is only
+            // moved to its queue, and is retried whatever the limit — a Poll(0) must not keep the ring closed.
+            if (_hasHeld && !_disposed && (dispatched < maxItems || !HasHandler(_held.Channel)))
+            {
+                ReceiveEntry held = _held;
+                _hasHeld = false;
+                if (!Route(ref held, now, ref dispatched, mayHold: false))
+                {
+                    // Still no room for it: the ring stays closed (the loop below is guarded by the held slot), but the
+                    // mailboxes do not pass through the ring and are dispatched all the same. Returning here would stop
+                    // every coalescing and ReliableLatest handler for as long as the hold lasts — while the transport
+                    // thread keeps acknowledging those values to the sender. A channel of a replaced engine gets here
+                    // (it takes no receive credit, so nothing keeps it within the pool), and an unreliable one the
+                    // application drained since the last pass began: its Drain is about to take the message. An
+                    // unreliable message of a channel nobody drained is queued by evicting backlog, or dropped (mayHold
+                    // is false). A reliable channel with credit does not get here: it always has a node.
+                    _held = held;
+                    _hasHeld = true;
+                }
+            }
+
+            while (dispatched < maxItems && !_disposed && !_hasHeld && ring.TryDequeue(out ReceiveEntry entry))
+            {
+                if (!Route(ref entry, now, ref dispatched, mayHold: true))
+                {
+                    _held = entry;
+                    _hasHeld = true;
+                }
+            }
+
+            if (!boxes.IsEmpty && dispatched < maxItems && !_disposed)
+            {
+                dispatched += DispatchMailboxes(boxes, maxItems - dispatched, now);
+            }
+
+            // A handler that was registered over a backlog has seen it by now, or will be looked at again by the next Poll.
+            SettleDueCreditLimits();
+            return dispatched;
+        }
+        finally
+        {
+            if (ownsBatch)
+            {
+                if (_receiveReturnCount != 0)
+                {
+                    FlushReceiveReturnBatch();
+                }
+
+                _receiveReturnBatch = null;
+                t_receiveReturnBatchInUse = false;
             }
         }
-
-        ReadOnlySpan<ReceiveMailbox> boxes = _core.Mailboxes;
-        if (!boxes.IsEmpty && dispatched < maxItems && !_disposed)
-        {
-            dispatched += DispatchMailboxes(boxes, maxItems - dispatched, now);
-        }
-
-        // A handler that was registered over a backlog has seen it by now, or will be looked at again by the next Poll.
-        SettleDueCreditLimits();
-        return dispatched;
     }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static BufferLease[] AllocateReceiveReturnBatch() => t_receiveReturnBatch = new BufferLease[ReceiveReturnBatchSize];
 
     private bool HasHandler(ushort channel)
     {
@@ -727,10 +884,99 @@ public sealed unsafe partial class QuiclyPeer
         finally
         {
             _dispatching = false;
-            if (!_dispatchRetained && Volatile.Read(ref _freed) == 0)
+            if (!_dispatchRetained && Volatile.Read(ref _freed) == 0 && !entry.Lease.IsEmpty)
             {
-                _core.ReturnReceive(in entry.Lease);
+                QueueReceiveReturn(in entry.Lease);
             }
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private void QueueReceiveReturn(in BufferLease lease)
+    {
+        BufferLease[]? batch = _receiveReturnBatch;
+        if (batch is null)
+        {
+            _core.ReturnReceive(in lease);
+            return;
+        }
+
+        int count = _receiveReturnCount;
+        Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(batch), (nuint)(uint)count) = lease;
+        count++;
+        long bytes = _receiveReturnBytes + lease.Length;
+        _receiveReturnCount = count;
+        _receiveReturnBytes = bytes;
+        if (count == ReceiveReturnBatchSize || bytes >= _receiveReturnByteThreshold)
+        {
+            FlushReceiveReturnBatch();
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private void FlushReceiveReturnBatch()
+    {
+        int count = _receiveReturnCount;
+        if (count == 0)
+        {
+            return;
+        }
+
+        BufferLease[] batch = _receiveReturnBatch!;
+        long bytes = _receiveReturnBytes;
+        _receiveReturnCount = 0;
+        _receiveReturnBytes = 0;
+        if (count == 1)
+        {
+            _core.ReturnReceive(in batch[0]);
+            return;
+        }
+
+        if (count > 2)
+        {
+            SortReturnBatch(batch, count);
+        }
+
+        _core.ReturnReceiveMany(batch.AsSpan(0, count), bytes);
+    }
+
+    /// <summary>
+    /// Groups a small batch (up to 32) of leases by <c>(ClassIndex, Shard)</c> so <see cref="SlabAllocator.ReturnMany"/>
+    /// pushes every lease belonging to the same free-list shard in a single CAS rather than splitting interleaved shards
+    /// into single-element pushes. O(n) no-op scan when already grouped/sorted (e.g. single-thread or single-shard traffic).
+    /// </summary>
+    private static void SortReturnBatch(BufferLease[] batch, int count)
+    {
+        int prevKey = (batch[0].ClassIndex << 8) | batch[0].Shard;
+        int i = 1;
+        for (; i < count; i++)
+        {
+            int key = (batch[i].ClassIndex << 8) | batch[i].Shard;
+            if (key < prevKey)
+            {
+                break;
+            }
+
+            prevKey = key;
+        }
+
+        if (i == count)
+        {
+            return;
+        }
+
+        for (; i < count; i++)
+        {
+            BufferLease item = batch[i];
+            int key = (item.ClassIndex << 8) | item.Shard;
+            int j = i - 1;
+            while (j >= 0 && ((batch[j].ClassIndex << 8) | batch[j].Shard) > key)
+            {
+                batch[j + 1] = batch[j];
+                j--;
+            }
+
+            batch[j + 1] = item;
         }
     }
 

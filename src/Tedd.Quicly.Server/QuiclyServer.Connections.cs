@@ -13,6 +13,7 @@ public sealed partial class QuiclyServer
 {
     // Guarded by _gate (touched by the listener's threads and the game thread).
     private readonly Lock _gate = new();
+    private readonly Lock _admittedLock = new();
     private readonly uint[] _generations;
     private readonly int[] _freeStack;
     private readonly Dictionary<AddressKey, int> _perAddress;
@@ -296,6 +297,11 @@ public sealed partial class QuiclyServer
             info.Unadmitted = true;
             _slots[slot] = new PeerSlot(activation.Peer, activation.Generation, PeerSlotState.Handshaking);
             activation.Peer.EnableFlushGate(); // FlushAll skips the peer whenever a Flush would do nothing
+            if (_shards is { } shards)
+            {
+                AddDenseSlot(shards[0], slot, activation.Peer, activation.Peer.NextPollDeadlineMicros, activation.Peer.NextFlushDeadlineMicros);
+            }
+
             UpdateDeadlines(slot, activation.Peer);
             if (slot >= _highWater)
             {
@@ -385,7 +391,7 @@ public sealed partial class QuiclyServer
     private void Release(int slot, QuiclyPeer peer, SlotInfo info)
     {
         peer.StateChanged -= _onStateChanged;
-        _admittedSet.RemoveCore(slot);
+        RemoveAdmittedSlot(slot);
         ClearTrackedSets(slot);
         if (info.Reserved)
         {
@@ -419,6 +425,15 @@ public sealed partial class QuiclyServer
             }
 
             _slots[slot] = new PeerSlot(null, generation, PeerSlotState.Free);
+            if (_shards is { } shards)
+            {
+                int shard = Volatile.Read(ref _peerShard[slot]);
+                if ((uint)shard < (uint)shards.Length)
+                {
+                    RemoveDenseSlot(shards[shard], slot);
+                }
+            }
+
             Volatile.Write(ref _peerShard[slot], 0);
             _deadlines[slot] = long.MaxValue;
             _flushDeadlines[slot] = long.MaxValue;
@@ -480,6 +495,7 @@ public sealed partial class QuiclyServer
         public bool Reserved;
         public bool Admitted;
         public bool AwaitingDecision;
+        public bool PendingAutoShard;
 
         public void Reset()
         {
@@ -490,6 +506,7 @@ public sealed partial class QuiclyServer
             Reserved = false;
             Admitted = false;
             AwaitingDecision = false;
+            PendingAutoShard = false;
         }
     }
 }

@@ -865,7 +865,7 @@ public sealed unsafe partial class QuiclyPeer
                 // PROTOCOL.md §7 "stream idle mid-message": watch the stream while a message is only half received (its
                 // staging lease and ring reservation are held), and stop watching when the message is complete. Refreshed
                 // by every accepted event, so only a peer that really stopped sending times out.
-                StreamTable.NoteProgress(ref record, context.Phase is StreamMessagePhase.End or StreamMessagePhase.Whole ? 0 : now);
+                _core.Streams.NoteProgress(ref record, context.Phase is StreamMessagePhase.End or StreamMessagePhase.Whole ? 0 : now);
             }
 
             consumed += segment.Length;
@@ -945,7 +945,7 @@ public sealed unsafe partial class QuiclyPeer
     private void NotifyEngineClosed(ref StreamRecord record, TransportStreamId id, bool aborted, ulong code)
     {
         // The engine releases whatever the half-received message held, so the idle watch stops here either way.
-        StreamTable.NoteProgress(ref record, 0);
+        _core.Streams.NoteProgress(ref record, 0);
         if (record.WaitsForCredit)
         {
             // It will not take the credit it waits for: the streams waiting behind it must not wait for its turn.

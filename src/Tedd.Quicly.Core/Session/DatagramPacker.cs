@@ -275,15 +275,29 @@ internal sealed unsafe class DatagramPacker
             // still mapped per member, as the owner would: a continuation of an earlier member may start closing the
             // transport, which changes the mapping of a canceled datagram. A local completion (refused submission) still
             // goes to the owners, which correct their counters.
-            NativeArray<int> links = entries.Next;
+            int* links = entries.Next.Pointer;
             if (!PeerCore.IsTransportDrop(in completion))
             {
-                while (m >= 0)
+                if (entries[container].Aux0 == 0)
                 {
-                    // Read the link first: finishing a member frees its slot, which a continuation may reuse at once.
-                    int next = links[m];
-                    _core.CompleteEntry(m, _core.MapCompletion(in completion));
-                    m = next;
+                    // Untracked direct members already detached leases and released pins/shared refs in Append, and
+                    // were never published individually (still Filling): discard slots directly without ReleasePayload.
+                    while (m >= 0)
+                    {
+                        int next = links[m];
+                        entries.Discard(m);
+                        m = next;
+                    }
+                }
+                else
+                {
+                    while (m >= 0)
+                    {
+                        // Read the link first: finishing a member frees its slot, which a continuation may reuse at once.
+                        int next = links[m];
+                        _core.CompleteEntry(m, _core.MapCompletion(in completion));
+                        m = next;
+                    }
                 }
             }
             else
@@ -340,14 +354,14 @@ internal sealed unsafe class DatagramPacker
             return false;
         }
 
-        if (!_core.TryRentSend(_maxPayload, out BufferLease lease))
+        if (!_core.TryRentSendWithPointer(_maxPayload, out BufferLease lease, out byte* buffer))
         {
             _core.DiscardEntry(slot);
             return false;
         }
 
-        _core.AttachLease(slot, in lease, 0);
-        _buffer = _core.GetPointer(in lease);
+        _core.AttachLeaseWithPointer(slot, in lease, buffer, 0);
+        _buffer = buffer;
         _length = PackedContainer.WriteHeader(new Span<byte>(_buffer, _maxPayload), _tick, _hasTick);
         _count = 0;
         _container = slot;
@@ -407,15 +421,20 @@ internal sealed unsafe class DatagramPacker
         // The bytes live in the container now; the member only waits for the container's outcome. A plain send lease leaves
         // the send budget here, as a return would, and its block goes back with the container's others when it closes
         // (ReturnCopied); a pin or a shared reference is released here.
-        BufferLease lease = entries.Leases[member];
-        if (!lease.IsEmpty)
+        byte internalFlags = entry.InternalFlags;
+        if ((internalFlags & SendEntry.InternalHasLease) != 0)
         {
-            entries.Leases[member] = BufferLease.Empty;
+            entry.InternalFlags = (byte)(internalFlags & ~SendEntry.InternalHasLease);
+            BufferLease lease = entries.Leases.Pointer[member];
             _core.ReleaseSendBudget(in lease);
             _copied[_copiedCount++] = lease;
         }
 
-        _core.ReleasePayload(member);
+        if (((internalFlags & SendEntry.InternalHasShared) | (byte)(entry.Flags & SendEntryFlags.Pinned)) != 0)
+        {
+            _core.ReleaseCommittedNonLeasePayload(member);
+        }
+
         _core.Counters.MessagesPacked++;
     }
 

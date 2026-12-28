@@ -49,6 +49,37 @@ public sealed class PeerSet
     /// <summary>The raw bits, 64 indices per word (index <c>i</c> is bit <c>i % 64</c> of word <c>i / 64</c>), for vectorised consumers.</summary>
     public ReadOnlySpan<ulong> Words => _words;
 
+    internal ulong[] WordsArray => _words;
+
+    internal bool IsSubsetOf(PeerSet other)
+    {
+        if (_count > other._count)
+        {
+            return false;
+        }
+
+        ulong[] words = _words;
+        ulong[] otherWords = other._words;
+        int shared = Math.Min(words.Length, otherWords.Length);
+        for (int i = 0; i < shared; i++)
+        {
+            if ((words[i] & ~otherWords[i]) != 0)
+            {
+                return false;
+            }
+        }
+
+        for (int i = shared; i < words.Length; i++)
+        {
+            if (words[i] != 0)
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
     /// <summary>Whether <paramref name="index"/> is in the set (false for indices outside the capacity).</summary>
     /// <param name="index">A peer index.</param>
     /// <returns><see langword="true"/> when the index is in the set.</returns>
@@ -219,6 +250,18 @@ public sealed class PeerSet
             Array.Clear(_words);
             _count = 0;
         }
+    }
+
+    internal void OrWordsCore(ReadOnlySpan<ulong> source, int addedCount)
+    {
+        ulong[] words = _words;
+        int len = Math.Min(words.Length, source.Length);
+        for (int i = 0; i < len; i++)
+        {
+            words[i] |= source[i];
+        }
+
+        _count += addedCount;
     }
 
     private void CheckOther(PeerSet other)

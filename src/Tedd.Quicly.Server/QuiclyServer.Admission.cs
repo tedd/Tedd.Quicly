@@ -308,8 +308,12 @@ public sealed partial class QuiclyServer
             TryReserve(info, allowOverCapacity: true);
             info.Admitted = true;
             _slots[slot] = new PeerSlot(peer, _slots[slot].Generation, PeerSlotState.Admitted);
-            _admittedSet.AddCore(slot);
+            AddAdmittedSlot(slot);
             PeerAdmitted?.Invoke(peer);
+            if (_adaptive is not null && _shardCount > 1 && Volatile.Read(ref _peerShard[slot]) == 0)
+            {
+                info.PendingAutoShard = true;
+            }
         }
         else if (to == PeerState.Closing)
         {
@@ -319,8 +323,40 @@ public sealed partial class QuiclyServer
             if (_slots[slot].State != PeerSlotState.Closing)
             {
                 _slots[slot] = new PeerSlot(peer, _slots[slot].Generation, PeerSlotState.Closing);
+                RemoveAdmittedSlot(slot);
+            }
+        }
+    }
+
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
+    private void AddAdmittedSlot(int slot)
+    {
+        if (_shardCount > 1)
+        {
+            lock (_admittedLock)
+            {
+                _admittedSet.AddCore(slot);
+            }
+        }
+        else
+        {
+            _admittedSet.AddCore(slot);
+        }
+    }
+
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
+    private void RemoveAdmittedSlot(int slot)
+    {
+        if (_shardCount > 1)
+        {
+            lock (_admittedLock)
+            {
                 _admittedSet.RemoveCore(slot);
             }
+        }
+        else
+        {
+            _admittedSet.RemoveCore(slot);
         }
     }
 

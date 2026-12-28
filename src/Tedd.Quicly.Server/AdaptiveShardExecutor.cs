@@ -287,13 +287,16 @@ internal sealed class AdaptiveShardExecutor : IDisposable
         }
         else if (desired < _activeWorkers)
         {
-            // Smooth hysteresis scale-down to avoid affinity/worker thrashing.
+            // Smooth hysteresis scale-down on placement/affinity so threads do not thrash,
+            // while waking only `desired` workers (all starting on the last L3 domain) for this smaller wave.
             if (++_lowLoadStreak >= _options.ScaleDownHysteresisTicks)
             {
                 _lowLoadStreak = 0;
                 int stepped = Math.Max(desired, (_activeWorkers + desired) >> 1);
                 SetActiveWorkers(stepped);
             }
+
+            return desired;
         }
         else
         {

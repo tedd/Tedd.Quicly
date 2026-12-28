@@ -18,6 +18,10 @@ public sealed partial class QuiclyServer
     private long _peersPolled;
     private long _peersFlushed;
     private long _peersDrained;
+    private long _prevTotalPeersFlushed;
+    private int _lastPollActivePeers;
+    private int _lastSendSharedAdmitted;
+    private bool _hasFlushedOnce;
     private long _earliestFlushDeadline = long.MaxValue;
 
     /// <summary>The tick the host last passed to <see cref="FlushAll"/>, which <see cref="FlushDue"/> passes on.</summary>
@@ -111,6 +115,7 @@ public sealed partial class QuiclyServer
                 if (budget == int.MaxValue)
                 {
                     int activeEstimate = EstimateActivePollPeers(now);
+                    _lastPollActivePeers = activeEstimate;
                     dispatched = tickExec.RunPollWave(now, activeEstimate);
                 }
                 else
@@ -196,7 +201,24 @@ public sealed partial class QuiclyServer
         long now = _clock.NowMicros;
         if (_adaptive is { Mode: ShardExecutionMode.AdaptiveTickDriven } tickExec && _shardCount > 1)
         {
-            tickExec.RunFlushWave(now, tick, _admittedSet.Count);
+            int admitted = _admittedSet.Count;
+            long flushedBefore = TotalPeersFlushed();
+            int recentFlushed = _hasFlushedOnce
+                ? (int)Math.Clamp(flushedBefore - _prevTotalPeersFlushed, 0, admitted)
+                : admitted;
+            int activeHint = Math.Max(recentFlushed, Math.Max(_lastPollActivePeers, _lastSendSharedAdmitted));
+            if (activeHint > admitted)
+            {
+                activeHint = admitted;
+            }
+
+            _lastSendSharedAdmitted = 0;
+            int idlePeers = admitted - activeHint;
+            // Idle quiescent peers hit the ~15ns CanSkipFlush->SkipFlush path (~32x cheaper than an active FlushAt).
+            int effectiveFlushWork = activeHint + (idlePeers >> 5);
+            tickExec.RunFlushWave(now, tick, effectiveFlushWork);
+            _prevTotalPeersFlushed = flushedBefore;
+            _hasFlushedOnce = true;
             return;
         }
 

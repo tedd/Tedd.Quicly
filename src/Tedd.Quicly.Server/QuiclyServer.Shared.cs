@@ -103,6 +103,7 @@ public sealed partial class QuiclyServer
             if (admitted != 0)
             {
                 _sharedAdmittedTotal += admitted;
+                _lastSendSharedAdmitted += admitted;
                 Track(in lease, admitted);
             }
         }

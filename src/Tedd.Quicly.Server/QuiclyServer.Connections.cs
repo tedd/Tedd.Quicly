@@ -52,10 +52,18 @@ public sealed partial class QuiclyServer
     /// by the server itself for work of its own (an accepted connection, an applied admission decision, a limit close, a peer
     /// whose message budget ran out or whose <see cref="QuiclyPeer.HasPendingWork"/> is still set after its Poll).
     /// </summary>
-    internal void MarkWork(int slot)
+    internal void MarkWork(int slot, bool notify = true)
     {
         if ((uint)slot >= (uint)_slots.Length)
         {
+            return;
+        }
+
+        // Why: [PAR-01][PAR-02] When sharding is enabled, route each slot's work bit into its owning shard's
+        // cache-line-isolated bitset and wake only that shard, avoiding _workBits[0] false sharing across MsQuic workers.
+        if (_shardCount > 1)
+        {
+            MarkWorkSharded(slot, notify);
             return;
         }
 
@@ -71,6 +79,13 @@ public sealed partial class QuiclyServer
         if ((Volatile.Read(ref word) & bit) == 0)
         {
             Interlocked.Or(ref word, bit);
+        }
+
+        // Why: PollSlot may leave the work bit set when !HasPendingWork; always forward real peer work edges
+        // (already edge-triggered by QuiclyPeer.NoteWork) so the host never misses a wakeup on an already-marked bit.
+        if (notify)
+        {
+            _onShardWork?.Invoke(0);
         }
     }
 
@@ -404,6 +419,7 @@ public sealed partial class QuiclyServer
             }
 
             _slots[slot] = new PeerSlot(null, generation, PeerSlotState.Free);
+            Volatile.Write(ref _peerShard[slot], 0);
             _deadlines[slot] = long.MaxValue;
             _flushDeadlines[slot] = long.MaxValue;
             info.Reset();

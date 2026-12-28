@@ -378,11 +378,16 @@ internal sealed unsafe class GroupStreamEngine : ChannelEngine
     /// <inheritdoc/>
     public override void FlushChannel(int channelIndex, ref FlushContext flush)
     {
-        DrainNotices();
+        if (!_notices.IsEmpty)
+        {
+            DrainNotices();
+        }
+
         int local = _localOf[channelIndex];
         ref GroupSendState send = ref _send[local];
         if (send.ListHead < 0)
         {
+            _core.ClearChannelDirty(channelIndex);
             return;
         }
 
@@ -442,6 +447,11 @@ internal sealed unsafe class GroupStreamEngine : ChannelEngine
             }
 
             group = next;
+        }
+
+        if (send.ListHead < 0)
+        {
+            _core.ClearChannelDirty(channelIndex);
         }
     }
 
@@ -589,6 +599,10 @@ internal sealed unsafe class GroupStreamEngine : ChannelEngine
     /// <inheritdoc/>
     public override void Flush(ref FlushContext flush)
     {
+        if (!_notices.IsEmpty)
+        {
+            DrainNotices();
+        }
     }
 
     /// <inheritdoc/>

@@ -284,6 +284,7 @@ public sealed unsafe partial class QuiclyPeer
         request.Kind = SendPayloadKind.Borrowed;
         request.Borrowed = payload;
         request.Length = payload.Length;
+        _core.MarkChannelDirty(index);
         return _core.GetEngine(index).SendRequestAsync(ref request, PeerOptions.ToMicros(timeout), cancellationToken);
     }
 
@@ -313,6 +314,11 @@ public sealed unsafe partial class QuiclyPeer
         response.Source = payload;
         response.Length = payload.Length;
         SendStatus status = _core.GetEngine(index).Respond(in request, ref response);
+        if (status == SendStatus.Admitted)
+        {
+            _core.MarkChannelDirty(index);
+        }
+
         return new SendResult(status, status == SendStatus.Admitted ? response.Token : default);
     }
 
@@ -426,6 +432,7 @@ public sealed unsafe partial class QuiclyPeer
             return SendResult.Rejected(status);
         }
 
+        _core.MarkChannelDirty(index);
         SendToken token = request.Token;
         if (options.Mode == SendMode.Immediate)
         {
@@ -789,7 +796,13 @@ public sealed unsafe partial class QuiclyPeer
             request.Length = item.Length;
         }
 
-        return _core.GetEngine(index).Admit(ref request);
+        SendStatus status = _core.GetEngine(index).Admit(ref request);
+        if (status == SendStatus.Admitted)
+        {
+            _core.MarkChannelDirty(index);
+        }
+
+        return status;
     }
 
     /// <summary>Returns the leases of every request still queued by other threads (the session closed or the peer is freed).</summary>

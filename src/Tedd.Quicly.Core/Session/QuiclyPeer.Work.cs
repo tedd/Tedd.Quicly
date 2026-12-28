@@ -67,40 +67,41 @@ public sealed unsafe partial class QuiclyPeer
     /// takes no receive credit, can still keep a message held and the probe set until it is drained.
     /// </para>
     /// </remarks>
-    public bool HasPendingWork
+    public bool HasPendingWork => HasPendingWorkAt(_clock.NowMicros);
+
+    // Why: [ALG-01] Accept the caller's already-sampled monotonic timestamp so QuiclyServer.PollShard/PollAll
+    // avoids redundant QueryPerformanceCounter syscalls when probing multiple peers per pass.
+    internal bool HasPendingWorkAt(long now)
     {
-        get
+        if (_disposed || IsFreed || _closedRaised)
         {
-            if (_disposed || IsFreed || _closedRaised)
-            {
-                return false;
-            }
-
-            if (HasWorkNow())
-            {
-                return true;
-            }
-
-            // Nothing is waiting, so the host will not poll — and only a Poll re-arms the edge. If the edge was consumed
-            // (by work another call took meanwhile, or by a publication this probe does not count, such as a mailbox
-            // value of a channel without a handler), re-arm it here, or every later publication would stay silent. The
-            // exchange is a full fence and the level is read again after it: work published before the fence is seen
-            // by that second read, work published after it finds the edge armed and raises the signal.
-            if (_workSignal is not null && Volatile.Read(ref _workSignalled) != 0)
-            {
-                Interlocked.Exchange(ref _workSignalled, 0);
-                return HasWorkNow();
-            }
-
             return false;
         }
+
+        if (HasWorkNow(now))
+        {
+            return true;
+        }
+
+        // Nothing is waiting, so the host will not poll — and only a Poll re-arms the edge. If the edge was consumed
+        // (by work another call took meanwhile, or by a publication this probe does not count, such as a mailbox
+        // value of a channel without a handler), re-arm it here, or every later publication would stay silent. The
+        // exchange is a full fence and the level is read again after it: work published before the fence is seen
+        // by that second read, work published after it finds the edge armed and raises the signal.
+        if (_workSignal is not null && Volatile.Read(ref _workSignalled) != 0)
+        {
+            Interlocked.Exchange(ref _workSignalled, 0);
+            return HasWorkNow(now);
+        }
+
+        return false;
     }
 
     // Engine work only a scheduler pass consumes: only a Connected peer runs a pass.
-    private bool HasWorkNow() =>
+    private bool HasWorkNow(long now) =>
         HasQueuedPollWork()
         || (_state == PeerState.Connected && (_latest is { HasUnsentControl: true } || _bulk is { HasPassWork: true }))
-        || _nextDeadlineMicros <= _clock.NowMicros;
+        || _nextDeadlineMicros <= now;
 
     /// <summary>
     /// What a <see cref="Poll"/> still has to serve: <see cref="HasPendingWork"/> without the engine work left for the next
@@ -109,8 +110,10 @@ public sealed unsafe partial class QuiclyPeer
     /// only for this, because polling it again cannot consume the rest; the edge was re-armed by that Poll, and the flush
     /// deadline the Poll brought forward is the host's to serve.
     /// </summary>
-    internal bool HasPendingPollWork =>
-        !_disposed && !IsFreed && !_closedRaised && (HasQueuedPollWork() || _timerDeadline <= _clock.NowMicros);
+    internal bool HasPendingPollWork => HasPendingPollWorkAt(_clock.NowMicros);
+
+    internal bool HasPendingPollWorkAt(long now) =>
+        !_disposed && !IsFreed && !_closedRaised && (HasQueuedPollWork() || _timerDeadline <= now);
 
     /// <summary>
     /// Brings the flush deadline forward to the engine work the transport thread (or the application) left since the last

@@ -98,6 +98,12 @@ public sealed unsafe partial class QuiclyPeer
     {
         ThrowIfDisposed();
         ArgumentOutOfRangeException.ThrowIfNegative(maxItems);
+        return PollAt(_clock.NowMicros, maxItems);
+    }
+
+    // Why: [ALG-01] Allow QuiclyServer to share its per-pass monotonic timestamp across PollShard/PollAll peers.
+    internal int PollAt(long now, int maxItems = int.MaxValue)
+    {
         if (_closedRaised || _inPoll)
         {
             return 0;
@@ -116,7 +122,6 @@ public sealed unsafe partial class QuiclyPeer
         int dispatched = 0;
         try
         {
-            long now = _clock.NowMicros;
             _core.NotePass(now);
             DrainCompletionsMarking(); // a completion that reaches an engine here is the next Flush's to follow up
             bool immediate = DrainForeignSends();

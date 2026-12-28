@@ -349,15 +349,33 @@ public class FlushAllGateTests
     }
 
     [Fact]
-    public async Task Bulk_Tables_Keep_Flushing_Every_Peer()
+    public async Task Bulk_Tables_Skip_Idle_Peers_And_Flush_Active_Bulk_Transfers()
     {
         await using ServerFixture f = new(o => o.Channels = BulkTable);
-        ConnectAdmitted(f, BulkTable);
+        QuiclyPeer client = ConnectAdmitted(f, BulkTable);
+        QuiclyPeer peer = f.ServerPeerOf(client);
         uint tick = 0;
         Ticks(f, 50, ref tick);
         long before = f.Server.PeersFlushed;
         f.Server.FlushAll(++tick);
+        Assert.Equal(before, f.Server.PeersFlushed);
+
+        // Once a bulk transfer starts, FlushAll must flush the peer rather than skipping it.
+        var descriptor = new BulkDescriptor(8, 1, 0, 1024);
+        _ = peer.BeginBulkSendAsync(descriptor, new MemoryBulkSource(new byte[1024]));
+        f.Server.FlushAll(++tick);
         Assert.Equal(before + 1, f.Server.PeersFlushed);
+    }
+
+    private sealed class MemoryBulkSource(byte[] data) : IBulkSource
+    {
+        public int Read(long offset, Span<byte> destination)
+        {
+            if (offset < 0 || offset >= data.Length) return 0;
+            int n = Math.Min(destination.Length, data.Length - (int)offset);
+            data.AsSpan((int)offset, n).CopyTo(destination);
+            return n;
+        }
     }
 
     [Fact]

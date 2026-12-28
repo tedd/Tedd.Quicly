@@ -119,6 +119,10 @@ internal sealed unsafe class PeerCore : IDisposable
     private readonly CompletionEntry[] _localCompletions;
     private readonly NativeArray<long> _stamps;
     private readonly bool _atomicSendBudget;
+    // Why: [ALG-01][JIT-02] Track channels with queued sends in a 64-bit mask so QuiclyPeer.FlushEngines skips
+    // empty channels without 14 virtual FlushChannel dispatches per pass on active 1-channel RTT/burst traffic.
+    private readonly bool _useDirtyChannelMask;
+    private ulong _dirtyChannels;
     // Game thread: one bit per send-entry slot whose expiry deadline waits for its first scheduler pass (StampExpiry,
     // ResolveExpiry), and the range of words that may hold one: the highest (-1 = none, the only thing a pass reads when
     // nothing waits) and the lowest. Both ends, because the entry table hands out the slot freed last: after a burst has
@@ -174,6 +178,7 @@ internal sealed unsafe class PeerCore : IDisposable
         _stamps = new NativeArray<long>(capacity);
         _expiryPending = new NativeArray<ulong>((capacity + 63) >> 6); // zeroed by NativeArray
         _atomicSendBudget = options.ThreadSafeSend;
+        _useDirtyChannelMask = _channels.Length <= 64 && options.EngineFactory is null;
         _userContexts = new NativeArray<ulong>(capacity);
         _entryOfToken = new int[capacity];
         Array.Fill(_entryOfToken, -1);
@@ -275,11 +280,38 @@ internal sealed unsafe class PeerCore : IDisposable
     /// <summary>The per-peer datagram packer (engines hand it entries from <see cref="ChannelEngine.FlushChannel"/>).</summary>
     public DatagramPacker Packer { get; }
 
-    /// <summary>
-    /// Dense channel indices in scheduling order (PROTOCOL.md §4.5): highest <see cref="ChannelDefinition.Priority"/> first,
-    /// ascending id among channels of equal priority. Precomputed at construction.
-    /// </summary>
+    /// <summary>Dense channel indices in scheduling order (PROTOCOL.md §4.5): highest <see cref="ChannelDefinition.Priority"/> first,
+    /// ascending id among channels of equal priority. Precomputed at construction.</summary>
     public ReadOnlySpan<int> ScheduleOrder => _scheduleOrder;
+
+    internal bool UseDirtyChannelMask => _useDirtyChannelMask;
+    internal ulong DirtyChannels => _dirtyChannels;
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal void MarkChannelDirty(int channelIndex)
+    {
+        if (_useDirtyChannelMask)
+        {
+            _dirtyChannels |= 1UL << channelIndex;
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal void ClearChannelDirty(int channelIndex)
+    {
+        if (_useDirtyChannelMask)
+        {
+            _dirtyChannels &= ~(1UL << channelIndex);
+        }
+    }
+
+    internal void MarkAllChannelsDirty()
+    {
+        if (_useDirtyChannelMask)
+        {
+            _dirtyChannels = _channels.Length == 64 ? ulong.MaxValue : ((1UL << _channels.Length) - 1UL);
+        }
+    }
 
     /// <summary>The admission stamp of the most recently admitted message (0 before the first; game thread).</summary>
     public long LastAdmissionStamp => _stamp;

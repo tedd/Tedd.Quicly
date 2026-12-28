@@ -44,11 +44,7 @@ public sealed unsafe partial class QuiclyPeer
         ReadOnlySpan<ChannelEngine> engines = _core.ActiveEngines;
         for (int i = 0; i < engines.Length; i++)
         {
-            if (engines[i].Mode == ChannelMode.Bulk)
-            {
-                allowed = false;
-            }
-            else if (engines[i] is ReliableOrderedEngine ordered)
+            if (engines[i] is ReliableOrderedEngine ordered)
             {
                 // A canceled request keeps its slot until a pass sweeps it (RunPollDeadlines); the cancel itself is invisible
                 // to every other level.
@@ -98,6 +94,8 @@ public sealed unsafe partial class QuiclyPeer
             || _sendWaiters.Count != 0
             || _flushWaiters.Count != 0
             || (_latest is not null && _latest.HasUnsentControl)
+            || (_bulk is not null && _bulk.HasFlushWork)
+            || HasBulkObjectWork
             || (_gateOrdered is not null && _gateOrdered.HasCanceledRequests)
             || (_gate.RttMatters && _ping.SmoothedRtt != _gate.Rtt))
         {

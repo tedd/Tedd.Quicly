@@ -352,6 +352,11 @@ internal abstract unsafe partial class DatagramEngine : ChannelEngine
 
             slot = next;
         }
+
+        if (send.QueueHead < 0)
+        {
+            _core.ClearChannelDirty(channelIndex);
+        }
     }
 
     /// <inheritdoc/>

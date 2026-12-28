@@ -96,9 +96,14 @@ public sealed partial class QuiclyServer
                 ApplyDecisions();
             }
 
+            if (_shardCount > 1 && Volatile.Read(ref _pendingFinalizeCount) != 0)
+            {
+                DrainPendingFinalizations();
+            }
+
             long now = _clock.NowMicros;
             int budget = maxItems;
-            int dispatched = PollMarked(now, ref budget);
+            int dispatched = _shardCount > 1 ? PollShardMarked(0, now, ref budget) : PollMarked(now, ref budget);
             if (now >= _earliestDeadline)
             {
                 dispatched += PollDue(now, ref budget);
@@ -187,6 +192,11 @@ public sealed partial class QuiclyServer
                     continue;
                 }
 
+                if (_shardCount > 1 && Volatile.Read(ref _peerShard[slot]) != 0)
+                {
+                    continue;
+                }
+
                 FlushGateDecision decision = peer.CanSkipFlush(now, thread);
                 if (decision != FlushGateDecision.Flush && stale)
                 {
@@ -218,7 +228,7 @@ public sealed partial class QuiclyServer
                 else
                 {
                     _peersFlushed++;
-                    peer.Flush(tick);
+                    peer.FlushAt(now, tick);
                     stale = true;
                     if (!ReferenceEquals(_slots[slot].Peer, peer))
                     {
@@ -263,44 +273,66 @@ public sealed partial class QuiclyServer
         bool scanned = false;
         try
         {
-            if (Vector.IsHardwareAccelerated && count >= Vector<long>.Count)
+            if (_shardCount > 1)
             {
-                Vector<long> nowVector = new(now);
-                Vector<long> minimum = new(long.MaxValue);
-                int last = count - Vector<long>.Count;
-                for (; slot <= last; slot += Vector<long>.Count)
+                // Why: when sharding is active, ignore non-zero shards' deadlines so Shard 0 never
+                // re-scans FlushDue on every PollAll pass waiting for another shard's peer.
+                for (; slot < count; slot++)
                 {
-                    Vector<long> block = new(deadlines, slot);
-                    if (Vector.LessThanOrEqualAny(block, nowVector))
+                    if (Volatile.Read(ref _peerShard[slot]) != 0)
                     {
-                        for (int k = slot; k < slot + Vector<long>.Count; k++)
-                        {
-                            if (deadlines[k] <= now)
-                            {
-                                FlushSlot(k);
-                            }
-                        }
-
-                        block = new Vector<long>(deadlines, slot);
+                        continue;
                     }
 
-                    minimum = Vector.Min(minimum, block);
-                }
+                    if (deadlines[slot] <= now)
+                    {
+                        FlushSlot(slot);
+                    }
 
-                for (int k = 0; k < Vector<long>.Count; k++)
-                {
-                    earliest = Math.Min(earliest, minimum[k]);
+                    earliest = Math.Min(earliest, deadlines[slot]);
                 }
             }
-
-            for (; slot < count; slot++)
+            else
             {
-                if (deadlines[slot] <= now)
+                if (Vector.IsHardwareAccelerated && count >= Vector<long>.Count)
                 {
-                    FlushSlot(slot);
+                    Vector<long> nowVector = new(now);
+                    Vector<long> minimum = new(long.MaxValue);
+                    int last = count - Vector<long>.Count;
+                    for (; slot <= last; slot += Vector<long>.Count)
+                    {
+                        Vector<long> block = new(deadlines, slot);
+                        if (Vector.LessThanOrEqualAny(block, nowVector))
+                        {
+                            for (int k = slot; k < slot + Vector<long>.Count; k++)
+                            {
+                                if (deadlines[k] <= now)
+                                {
+                                    FlushSlot(k);
+                                }
+                            }
+
+                            block = new Vector<long>(deadlines, slot);
+                        }
+
+                        minimum = Vector.Min(minimum, block);
+                    }
+
+                    for (int k = 0; k < Vector<long>.Count; k++)
+                    {
+                        earliest = Math.Min(earliest, minimum[k]);
+                    }
                 }
 
-                earliest = Math.Min(earliest, deadlines[slot]);
+                for (; slot < count; slot++)
+                {
+                    if (deadlines[slot] <= now)
+                    {
+                        FlushSlot(slot);
+                    }
+
+                    earliest = Math.Min(earliest, deadlines[slot]);
+                }
             }
 
             scanned = true;
@@ -314,6 +346,11 @@ public sealed partial class QuiclyServer
     /// <summary>Flushes one peer for <see cref="FlushDue"/> and records its new deadlines.</summary>
     private void FlushSlot(int slot)
     {
+        if (_shardCount > 1 && Volatile.Read(ref _peerShard[slot]) != 0)
+        {
+            return;
+        }
+
         QuiclyPeer? peer = _slots[slot].Peer;
         if (peer is null || peer.IsDisposed)
         {
@@ -431,44 +468,66 @@ public sealed partial class QuiclyServer
         bool scanned = false;
         try
         {
-            if (Vector.IsHardwareAccelerated && count >= Vector<long>.Count)
+            if (_shardCount > 1)
             {
-                Vector<long> nowVector = new(now);
-                Vector<long> minimum = new(long.MaxValue);
-                int last = count - Vector<long>.Count;
-                for (; slot <= last; slot += Vector<long>.Count)
+                // Why: when sharding is active, ignore non-zero shards' deadlines so Shard 0 never
+                // re-scans PollDue on every PollAll pass waiting for another shard's peer.
+                for (; slot < count; slot++)
                 {
-                    Vector<long> block = new(deadlines, slot);
-                    if (Vector.LessThanOrEqualAny(block, nowVector))
+                    if (Volatile.Read(ref _peerShard[slot]) != 0)
                     {
-                        for (int k = slot; k < slot + Vector<long>.Count; k++)
-                        {
-                            if (deadlines[k] <= now)
-                            {
-                                dispatched += PollSlot(k, now, ref budget);
-                            }
-                        }
-
-                        block = new Vector<long>(deadlines, slot);
+                        continue;
                     }
 
-                    minimum = Vector.Min(minimum, block);
-                }
+                    if (deadlines[slot] <= now)
+                    {
+                        dispatched += PollSlot(slot, now, ref budget);
+                    }
 
-                for (int k = 0; k < Vector<long>.Count; k++)
-                {
-                    earliest = Math.Min(earliest, minimum[k]);
+                    earliest = Math.Min(earliest, deadlines[slot]);
                 }
             }
-
-            for (; slot < count; slot++)
+            else
             {
-                if (deadlines[slot] <= now)
+                if (Vector.IsHardwareAccelerated && count >= Vector<long>.Count)
                 {
-                    dispatched += PollSlot(slot, now, ref budget);
+                    Vector<long> nowVector = new(now);
+                    Vector<long> minimum = new(long.MaxValue);
+                    int last = count - Vector<long>.Count;
+                    for (; slot <= last; slot += Vector<long>.Count)
+                    {
+                        Vector<long> block = new(deadlines, slot);
+                        if (Vector.LessThanOrEqualAny(block, nowVector))
+                        {
+                            for (int k = slot; k < slot + Vector<long>.Count; k++)
+                            {
+                                if (deadlines[k] <= now)
+                                {
+                                    dispatched += PollSlot(k, now, ref budget);
+                                }
+                            }
+
+                            block = new Vector<long>(deadlines, slot);
+                        }
+
+                        minimum = Vector.Min(minimum, block);
+                    }
+
+                    for (int k = 0; k < Vector<long>.Count; k++)
+                    {
+                        earliest = Math.Min(earliest, minimum[k]);
+                    }
                 }
 
-                earliest = Math.Min(earliest, deadlines[slot]);
+                for (; slot < count; slot++)
+                {
+                    if (deadlines[slot] <= now)
+                    {
+                        dispatched += PollSlot(slot, now, ref budget);
+                    }
+
+                    earliest = Math.Min(earliest, deadlines[slot]);
+                }
             }
 
             scanned = true;
@@ -488,6 +547,11 @@ public sealed partial class QuiclyServer
     /// </summary>
     private int PollSlot(int slot, long now, ref int budget)
     {
+        if (_shardCount > 1 && Volatile.Read(ref _peerShard[slot]) != 0)
+        {
+            return 0;
+        }
+
         QuiclyPeer? peer = _slots[slot].Peer;
         if (peer is null)
         {
@@ -513,19 +577,19 @@ public sealed partial class QuiclyServer
             return 0;
         }
 
-        if (PollOverride is null && !peer.HasPendingWork)
+        if (PollOverride is null && !peer.HasPendingWorkAt(now))
         {
             // Nothing is waiting. The probe that answers false re-arms the peer's work signal itself (HasPendingWork), so
             // no publication can be missed; the slot keeps its bit all the same, as it did when only a Poll re-armed
             // the edge: the next PollAll probes again.
-            MarkWork(slot);
+            MarkWork(slot, notify: false);
             UpdateDeadlines(slot, peer);
             return 0;
         }
 
         _peersPolled++;
         int given = budget;
-        int dispatched = PollOverride is { } poll ? poll(peer, given) : peer.Poll(given);
+        int dispatched = PollOverride is { } poll ? poll(peer, given) : peer.PollAt(now, given);
         if (given != int.MaxValue)
         {
             budget = Math.Max(0, given - dispatched);
@@ -551,14 +615,14 @@ public sealed partial class QuiclyServer
         }
 
         UpdateDeadlines(slot, peer);
-        if (peer.HasPendingPollWork && peer.NextPollDeadlineMicros > now)
+        if (peer.HasPendingPollWorkAt(now) && peer.NextPollDeadlineMicros > now)
         {
             // Work this Poll did not consume (a message of a channel without a handler, a stream held back): the peer raises
             // no second signal for it, so the level is what keeps the slot marked. Engine work only a Flush consumes (the
             // ReliableLatest acks the peer owes, Bulk control) is left out: polling again cannot serve it, the Poll brought the
             // peer's flush deadline forward to it (UpdateDeadlines above, then this PollAll's or the next one's FlushAll), and
             // the Poll re-armed the peer's edge for anything published after it.
-            MarkWork(slot);
+            MarkWork(slot, notify: false);
         }
 
         return dispatched;

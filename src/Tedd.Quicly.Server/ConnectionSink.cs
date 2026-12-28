@@ -66,42 +66,92 @@ internal sealed class ConnectionSink : ITransportSink
     /// <summary>Takes a pending limit-close request (game thread).</summary>
     public bool TakeLimitClose() => Volatile.Read(ref _limitClose) != 0 && Interlocked.Exchange(ref _limitClose, 0) != 0;
 
-    public void OnConnected(in TransportConnectedInfo info) => _inner.OnConnected(in info);
+    public void OnConnected(in TransportConnectedInfo info)
+    {
+        _inner.OnConnected(in info);
+        _server.WakeShardForSlot(_slot);
+    }
 
-    public void OnDatagramReceived(ReadOnlySpan<byte> payload) => _inner.OnDatagramReceived(payload);
+    public void OnDatagramReceived(ReadOnlySpan<byte> payload)
+    {
+        _inner.OnDatagramReceived(payload);
+        _server.WakeShardForSlot(_slot);
+    }
 
-    public void OnPeerStreamStarted(TransportStreamId id, StreamKind kind) => _inner.OnPeerStreamStarted(id, kind);
+    public void OnPeerStreamStarted(TransportStreamId id, StreamKind kind)
+    {
+        _inner.OnPeerStreamStarted(id, kind);
+        _server.WakeShardForSlot(_slot);
+    }
 
-    public void OnStreamStarted(TransportStreamId id, ulong context, TransportStatus status) => _inner.OnStreamStarted(id, context, status);
+    public void OnStreamStarted(TransportStreamId id, ulong context, TransportStatus status)
+    {
+        _inner.OnStreamStarted(id, context, status);
+        _server.WakeShardForSlot(_slot);
+    }
 
-    public ReceiveResult OnStreamReceived(TransportStreamId id, ReadOnlySpan<TransportSegment> segments, ulong absoluteOffset, bool fin) =>
-        _inner.OnStreamReceived(id, segments, absoluteOffset, fin);
+    public ReceiveResult OnStreamReceived(TransportStreamId id, ReadOnlySpan<TransportSegment> segments, ulong absoluteOffset, bool fin)
+    {
+        ReceiveResult result = _inner.OnStreamReceived(id, segments, absoluteOffset, fin);
+        _server.WakeShardForSlot(_slot);
+        return result;
+    }
 
-    public void OnStreamSendCompleted(TransportStreamId id, ulong context, bool canceled) => _inner.OnStreamSendCompleted(id, context, canceled);
+    public void OnStreamSendCompleted(TransportStreamId id, ulong context, bool canceled)
+    {
+        _inner.OnStreamSendCompleted(id, context, canceled);
+        _server.WakeShardForSlot(_slot);
+    }
 
-    public void OnDatagramSendStateChanged(ulong context, DatagramSendState state) => _inner.OnDatagramSendStateChanged(context, state);
+    public void OnDatagramSendStateChanged(ulong context, DatagramSendState state)
+    {
+        _inner.OnDatagramSendStateChanged(context, state);
+        _server.WakeShardForSlot(_slot);
+    }
 
-    public void OnStreamAborted(TransportStreamId id, ulong errorCode, StreamAbortDirection direction) => _inner.OnStreamAborted(id, errorCode, direction);
+    public void OnStreamAborted(TransportStreamId id, ulong errorCode, StreamAbortDirection direction)
+    {
+        _inner.OnStreamAborted(id, errorCode, direction);
+        _server.WakeShardForSlot(_slot);
+    }
 
-    public void OnStreamPeerSendShutdown(TransportStreamId id) => _inner.OnStreamPeerSendShutdown(id);
+    public void OnStreamPeerSendShutdown(TransportStreamId id)
+    {
+        _inner.OnStreamPeerSendShutdown(id);
+        _server.WakeShardForSlot(_slot);
+    }
 
-    public void OnStreamShutdownComplete(TransportStreamId id) => _inner.OnStreamShutdownComplete(id);
+    public void OnStreamShutdownComplete(TransportStreamId id)
+    {
+        _inner.OnStreamShutdownComplete(id);
+        _server.WakeShardForSlot(_slot);
+    }
 
-    public void OnDatagramCapabilityChanged(bool enabled, int maxPayload) => _inner.OnDatagramCapabilityChanged(enabled, maxPayload);
+    public void OnDatagramCapabilityChanged(bool enabled, int maxPayload)
+    {
+        _inner.OnDatagramCapabilityChanged(enabled, maxPayload);
+        _server.WakeShardForSlot(_slot);
+    }
 
     public void OnIdealSendBufferSize(TransportStreamId id, ulong bytes) => _inner.OnIdealSendBufferSize(id, bytes);
 
-    public void OnStreamsAvailable(ushort bidirectional, ushort unidirectional) => _inner.OnStreamsAvailable(bidirectional, unidirectional);
+    public void OnStreamsAvailable(ushort bidirectional, ushort unidirectional)
+    {
+        _inner.OnStreamsAvailable(bidirectional, unidirectional);
+        _server.WakeShardForSlot(_slot);
+    }
 
     public void OnPeerAddressChanged(in TransportConnectedInfo info)
     {
         _inner.OnPeerAddressChanged(in info);
         _server.OnAddressChanged(this, info.RemoteEndPoint);
+        _server.WakeShardForSlot(_slot);
     }
 
     public void OnClosed(TransportCloseReason reason, ulong errorCode, int transportStatus)
     {
         _inner.OnClosed(reason, errorCode, transportStatus); // the peer releases the payloads the transport still held here
+        _server.WakeShardForSlot(_slot);
         SetLifetime(LifetimeClosed);
     }
 

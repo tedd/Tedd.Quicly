@@ -281,11 +281,16 @@ internal sealed unsafe partial class ReliableOrderedEngine : ChannelEngine
     /// <inheritdoc/>
     public override void FlushChannel(int channelIndex, ref FlushContext flush)
     {
-        DrainNotices();
+        if (!_notices.IsEmpty)
+        {
+            DrainNotices();
+        }
+
         int local = _localOf[channelIndex];
         ref OrderedSendState send = ref _send[local];
         if (send.QueueHead < 0)
         {
+            _core.ClearChannelDirty(channelIndex);
             return;
         }
 
@@ -293,6 +298,7 @@ internal sealed unsafe partial class ReliableOrderedEngine : ChannelEngine
         {
             case StreamPhase.Closed:
                 FailQueued(ref send, DeliveryStatus.Failed);
+                _core.ClearChannelDirty(channelIndex);
                 return;
             case StreamPhase.Starting:
             case StreamPhase.Refused:
@@ -322,11 +328,20 @@ internal sealed unsafe partial class ReliableOrderedEngine : ChannelEngine
                 return;
             }
         }
+
+        if (send.QueueHead < 0)
+        {
+            _core.ClearChannelDirty(channelIndex);
+        }
     }
 
     /// <inheritdoc/>
     public override void Flush(ref FlushContext flush)
     {
+        if (!_notices.IsEmpty)
+        {
+            DrainNotices();
+        }
     }
 
     /// <inheritdoc/>
@@ -613,6 +628,7 @@ internal sealed unsafe partial class ReliableOrderedEngine : ChannelEngine
         long payloadBytes = 0;
         long admitted = 0;
         bool priority = false;
+        bool canCoalesce = !opening;
         int slot = send.QueueHead;
         while (slot >= 0 && used + 2 <= capacity)
         {
@@ -655,7 +671,12 @@ internal sealed unsafe partial class ReliableOrderedEngine : ChannelEngine
             bytes += size;
             payloadBytes += payloadLength;
             admitted += entry.Aux0;
-            priority |= (entry.Flags & SendEntryFlags.Immediate) != 0;
+            SendEntryFlags entryFlags = entry.Flags;
+            priority |= (entryFlags & SendEntryFlags.Immediate) != 0;
+            if ((entryFlags & SendEntryFlags.Tracked) != 0)
+            {
+                canCoalesce = false;
+            }
             entry.Aux1 = InCarrier;
             links[slot] = -1;
             if (last < 0)
@@ -685,8 +706,45 @@ internal sealed unsafe partial class ReliableOrderedEngine : ChannelEngine
             return false;
         }
 
-        entries.BatchHead[carrier] = first;
-        entries.BatchCount[carrier] = members;
+        // Why: [MEM-02][ALG-02] When batching 2+ small untracked messages on an open stream (<= 4 KiB total),
+        // coalesce their scattered header+payload segments into ONE contiguous slab block (1 QUIC_BUFFER instead
+        // of up to 64) and free all member entries/slabs immediately in L1 upon SubmitStream admission.
+        bool coalesced = false;
+        BufferLease coalescedLease = BufferLease.Empty;
+        int submittedSegments = used;
+        if (canCoalesce && members >= 2 && bytes <= 4096 && _core.TryRentSend((int)bytes, out coalescedLease))
+        {
+            byte* dst = _core.GetPointer(in coalescedLease);
+            int offset = 0;
+            for (int seg = 0; seg < used; seg++)
+            {
+                TransportSegment s = segments[seg];
+                int len = (int)s.Length;
+                if (len > 0)
+                {
+                    Buffer.MemoryCopy(s.Buffer, dst + offset, len, len);
+                    offset += len;
+                }
+            }
+
+            segments[0] = new TransportSegment(dst, offset);
+            submittedSegments = 1;
+            _core.AttachLease(carrier, in coalescedLease, offset);
+            coalesced = true;
+        }
+
+        if (coalesced)
+        {
+            entries.BatchHead[carrier] = -1;
+            entries.BatchCount[carrier] = members;
+            entries.Keys[carrier] = (ulong)admitted;
+        }
+        else
+        {
+            entries.BatchHead[carrier] = first;
+            entries.BatchCount[carrier] = members;
+        }
+
         ref SendEntry carrierEntry = ref entries[carrier];
         carrierEntry.Aux0 = run;
         carrierEntry.Aux1 = CarrierBase + send.StreamSerial;
@@ -698,11 +756,12 @@ internal sealed unsafe partial class ReliableOrderedEngine : ChannelEngine
 
         // Datagrams the scheduler handed to the packer earlier in this pass (channels of higher priority) leave first.
         _core.Packer.SubmitPending(ref flush);
-        TransportStatus status = _core.SubmitStream(send.Stream, segments, used, carrier, flags);
+        TransportStatus status = _core.SubmitStream(send.Stream, segments, submittedSegments, carrier, flags);
         if (status != TransportStatus.Success)
         {
             // No completion follows a refused call: the messages go back to the head of the queue in order.
             RequeueFront(ref send, first, wasInFlight: false, ref counters);
+            _core.MarkChannelDirty(_denseOf[local]);
             entries.ClearBatch(carrier);
             _core.DiscardEntry(carrier);
             arena.Free(run);
@@ -717,6 +776,19 @@ internal sealed unsafe partial class ReliableOrderedEngine : ChannelEngine
             }
 
             return false;
+        }
+
+        if (coalesced)
+        {
+            // Bytes are now owned by the single carrier slab lease; release all member entries & slabs immediately.
+            int m = first;
+            while (m >= 0)
+            {
+                int next = links[m];
+                entries[m].Aux1 = Finished;
+                _core.CompleteEntry(m, DeliveryStatus.Delivered);
+                m = next;
+            }
         }
 
         send.InFlightCount += members;
@@ -793,8 +865,20 @@ internal sealed unsafe partial class ReliableOrderedEngine : ChannelEngine
 
         _core.Segments.Free((int)carrierEntry.Aux0);
         int first = entries.BatchHead[carrier];
+        int batchCount = entries.BatchCount[carrier];
+        long coalescedAdmitted = (long)entries.Keys[carrier];
         entries.ClearBatch(carrier);
-        if (!completion.Canceled)
+        if (first < 0)
+        {
+            // Coalesced carrier: untracked members were already released on SubmitStream admission.
+            send.InFlightCount -= batchCount;
+            send.InFlightBytes -= coalescedAdmitted;
+            if (completion.Canceled && !_core.IsTransportClosing && current && send.Phase is StreamPhase.Open or StreamPhase.Starting)
+            {
+                CloseChannel(ref send, DeliveryStatus.Failed);
+            }
+        }
+        else if (!completion.Canceled)
         {
             FinishMembers(ref send, first, DeliveryStatus.Delivered);
         }
@@ -807,6 +891,7 @@ internal sealed unsafe partial class ReliableOrderedEngine : ChannelEngine
             // The peer's stream limit refused the start: nothing reached the peer. The messages go out again, first, on a
             // new stream once the peer grants credit.
             RequeueFront(ref send, first, wasInFlight: true, ref counters);
+            _core.MarkChannelDirty(dense);
             if (send.CarriersOutstanding == 0)
             {
                 send.Phase = StreamPhase.Blocked;

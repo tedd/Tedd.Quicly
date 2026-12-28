@@ -1,3 +1,4 @@
+using System.Numerics;
 using Tedd.Quicly.Core.Session.Engines;
 using Tedd.Quicly.Core.Transport;
 
@@ -32,6 +33,12 @@ public sealed unsafe partial class QuiclyPeer
     public void Flush(uint tick = 0)
     {
         ThrowIfDisposed();
+        FlushAt(_clock.NowMicros, tick);
+    }
+
+    // Why: [ALG-01] Allow QuiclyServer.FlushShard/FlushAll to reuse its per-pass timestamp without extra QPC calls.
+    internal void FlushAt(long now, uint tick = 0)
+    {
         if (_closedRaised || _inFlush)
         {
             return;
@@ -43,7 +50,6 @@ public sealed unsafe partial class QuiclyPeer
         NoteGameThread();
         try
         {
-            long now = _clock.NowMicros;
             _core.NotePass(now);
             OpenFlushGate();
             DrainCompletions();
@@ -254,11 +260,40 @@ public sealed unsafe partial class QuiclyPeer
             flush.CancelBlockedDatagrams = TransportHonoursCancelOnBlocked();
             DatagramPacker packer = _core.Packer;
             packer.Begin(in flush);
-            ReadOnlySpan<int> order = _core.ScheduleOrder;
-            for (int i = 0; i < order.Length; i++)
+            if (_core.UseDirtyChannelMask)
             {
-                int channelIndex = order[i];
-                _core.GetEngine(channelIndex).FlushChannel(channelIndex, ref flush);
+                // Why: [ALG-01][JIT-02] Jump directly to channels that have queued sends instead of doing 14
+                // virtual FlushChannel dispatches per pass when only 1-2 channels are active.
+                ulong dirty = _core.DirtyChannels;
+                if (dirty != 0)
+                {
+                    if ((dirty & (dirty - 1)) == 0)
+                    {
+                        int ch = BitOperations.TrailingZeroCount(dirty);
+                        _core.GetEngine(ch).FlushChannel(ch, ref flush);
+                    }
+                    else
+                    {
+                        ReadOnlySpan<int> order = _core.ScheduleOrder;
+                        for (int i = 0; i < order.Length; i++)
+                        {
+                            int channelIndex = order[i];
+                            if ((dirty & (1UL << channelIndex)) != 0)
+                            {
+                                _core.GetEngine(channelIndex).FlushChannel(channelIndex, ref flush);
+                            }
+                        }
+                    }
+                }
+            }
+            else
+            {
+                ReadOnlySpan<int> order = _core.ScheduleOrder;
+                for (int i = 0; i < order.Length; i++)
+                {
+                    int channelIndex = order[i];
+                    _core.GetEngine(channelIndex).FlushChannel(channelIndex, ref flush);
+                }
             }
 
             ReadOnlySpan<ChannelEngine> engines = _core.ActiveEngines;

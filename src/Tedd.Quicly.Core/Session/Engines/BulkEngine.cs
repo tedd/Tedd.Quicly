@@ -492,6 +492,10 @@ internal sealed unsafe partial class BulkEngine : ChannelEngine, IBulkCancelSink
     internal bool HasPassWork =>
         !_control.IsEmpty || !_notices.IsEmpty || _sendsChanged || Volatile.Read(ref _cancelRequested) != 0 || OwesProgress();
 
+    // Why: [ALG-01] Include _liveSends so QuiclyPeer.CanSkipFlush skips idle peers on tables with Bulk channels
+    // while still flushing whenever any bulk send, notice, control message, cancel, or progress update is active.
+    internal bool HasFlushWork => _liveSends > 0 || HasPassWork;
+
     /// <summary>
     /// Lowers <paramref name="deadline"/> to when the next pass has the work <see cref="HasPassWork"/> reports (game thread,
     /// the end of a Poll): now for a transfer's discrete events — a range request, cancel or reject from the peer, a notice

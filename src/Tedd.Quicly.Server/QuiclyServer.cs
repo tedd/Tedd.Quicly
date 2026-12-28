@@ -188,6 +188,8 @@ public sealed partial class QuiclyServer : IAsyncDisposable
             _flushDeadlines = new long[capacity];
             Array.Fill(_flushDeadlines, long.MaxValue);
             _workBits = new long[(capacity + 63) >> 6];
+            _peerShard = new int[capacity];
+            _pendingFinalizeBits = new long[(capacity + 63) >> 6];
             _generations = new uint[capacity];
             Array.Fill(_generations, 1u);
             _freeStack = new int[capacity];

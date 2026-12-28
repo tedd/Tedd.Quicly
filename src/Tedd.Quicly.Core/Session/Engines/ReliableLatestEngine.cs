@@ -600,15 +600,24 @@ internal sealed unsafe partial class ReliableLatestEngine : ChannelEngine
     /// <inheritdoc/>
     public override void FlushChannel(int channelIndex, ref FlushContext flush)
     {
-        DrainNotices();
+        if (!_notices.IsEmpty || !_streamNotices.IsEmpty)
+        {
+            DrainNotices();
+        }
+
         int local = _localOf[channelIndex];
         ref LatestSendState send = ref _send[local];
         if (send.PendingHead < 0)
         {
+            _core.ClearChannelDirty(channelIndex);
             return;
         }
 
         DrainQueue(local, ref send, ref flush, retries: false);
+        if (send.PendingHead < 0)
+        {
+            _core.ClearChannelDirty(channelIndex);
+        }
     }
 
     /// <inheritdoc/>
@@ -1471,6 +1480,7 @@ internal sealed unsafe partial class ReliableLatestEngine : ChannelEngine
         send.PendingHead = value;
         send.PendingCount++;
         send.PendingBytes += entry.Aux0;
+        _core.MarkChannelDirty(_core.ChannelIndexOf(entry.Channel));
     }
 
     /// <inheritdoc/>

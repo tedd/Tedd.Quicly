@@ -45,6 +45,7 @@ internal sealed class AdaptiveShardExecutor : IDisposable
     private uint _waveTick;
     private int _waveActiveWorkerCount; // number of background workers participating (0.._workers.Length)
     private PeerSet? _waveSendSet;
+    private bool _waveSendUseDense;
     private SendHeader _waveSendHeader;
     private SharedLease _waveSendLease;
     private int _waveSendLength;
@@ -222,6 +223,7 @@ internal sealed class AdaptiveShardExecutor : IDisposable
     /// <summary>Executes one adaptive <see cref="QuiclyServer.SendShared"/> wave across all shards.</summary>
     public void RunSendSharedWave(
         PeerSet set,
+        bool useDense,
         in SendHeader header,
         in SharedLease lease,
         int length,
@@ -235,12 +237,13 @@ internal sealed class AdaptiveShardExecutor : IDisposable
         if (targetWorkers <= 1)
         {
             _inlineWaves++;
-            _server.SendSharedShardRangeInline(0, _logicalShards, set, in header, in lease, length, in options, sharedAdmitted, sharedRejected, out admitted, out rejected);
+            _server.SendSharedShardRangeInline(0, _logicalShards, set, useDense, in header, in lease, length, in options, sharedAdmitted, sharedRejected, out admitted, out rejected);
             return;
         }
 
         _waveKind = WaveSendShared;
         _waveSendSet = set;
+        _waveSendUseDense = useDense;
         _waveSendHeader = header;
         _waveSendLease = lease;
         _waveSendLength = length;
@@ -435,6 +438,7 @@ internal sealed class AdaptiveShardExecutor : IDisposable
                         0,
                         coordEnd,
                         _waveSendSet!,
+                        _waveSendUseDense,
                         in _waveSendHeader,
                         in _waveSendLease,
                         _waveSendLength,
@@ -656,6 +660,7 @@ internal sealed class AdaptiveShardExecutor : IDisposable
                             start,
                             end,
                             _waveSendSet!,
+                            _waveSendUseDense,
                             in _waveSendHeader,
                             in _waveSendLease,
                             _waveSendLength,

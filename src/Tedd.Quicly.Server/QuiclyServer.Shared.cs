@@ -66,7 +66,9 @@ public sealed partial class QuiclyServer
         {
             if (_adaptive is { Mode: ShardExecutionMode.AdaptiveTickDriven } tickExec && _shardCount > 1)
             {
-                tickExec.RunSendSharedWave(set, in header, in lease, length, in options, _sharedAdmitted, _sharedRejected, out admitted, out rejected);
+                bool useDense = Volatile.Read(ref _pendingFinalizeCount) == 0
+                    && (ReferenceEquals(set, _admittedSet) || set.IsSubsetOf(_admittedSet));
+                tickExec.RunSendSharedWave(set, useDense, in header, in lease, length, in options, _sharedAdmitted, _sharedRejected, out admitted, out rejected);
             }
             else
             {
@@ -85,7 +87,6 @@ public sealed partial class QuiclyServer
                     if (result.IsAdmitted)
                     {
                         _sharedAdmitted.AddCore(slot);
-                        _sharedStatus[slot] = (byte)SendStatus.Admitted;
                         admitted++;
                     }
                     else
@@ -113,6 +114,7 @@ public sealed partial class QuiclyServer
         int startShard,
         int endShard,
         PeerSet set,
+        bool useDense,
         in SendHeader header,
         in SharedLease lease,
         int length,
@@ -124,10 +126,60 @@ public sealed partial class QuiclyServer
     {
         admitted = 0;
         rejected = 0;
-        int[] peerShard = _peerShard;
-        PeerSlot[] slots = _slots;
         byte[] sharedStatus = _sharedStatus;
         SharedLeaseTable sharedLeases = _sharedLeases;
+
+        if (useDense && _shards is { } shards)
+        {
+            ulong[] setWords = set.WordsArray;
+            for (int s = startShard; s < endShard; s++)
+            {
+                ShardLane lane = shards[s];
+                if (s != 0 && Volatile.Read(ref lane.Work.HasPendingAdds) != 0)
+                {
+                    DrainShardPendingAdds(s, lane);
+                }
+
+                int count = lane.Owner.DenseCount;
+                int[] denseSlots = lane.DenseSlots;
+                QuiclyPeer[] densePeers = lane.DensePeers;
+                for (int i = 0; i < count; i++)
+                {
+                    int slot = denseSlots[i];
+                    if ((setWords[slot >> 6] & (1UL << (slot & 63))) == 0)
+                    {
+                        continue;
+                    }
+
+                    QuiclyPeer peer = densePeers[i];
+                    if (peer is null || peer.IsDisposed)
+                    {
+                        rejectedSet.AddCore(slot);
+                        sharedStatus[slot] = (byte)SendStatus.NotConnected;
+                        rejected++;
+                        continue;
+                    }
+
+                    SendResult result = peer.SendShared(in header, sharedLeases, in lease, length, options);
+                    if (result.IsAdmitted)
+                    {
+                        admittedSet.AddCore(slot);
+                        admitted++;
+                    }
+                    else
+                    {
+                        rejectedSet.AddCore(slot);
+                        sharedStatus[slot] = (byte)result.Status;
+                        rejected++;
+                    }
+                }
+            }
+
+            return;
+        }
+
+        int[] peerShard = _peerShard;
+        PeerSlot[] slots = _slots;
         bool allShards = startShard == 0 && endShard >= _shardCount;
 
         foreach (int slot in set)
@@ -154,7 +206,6 @@ public sealed partial class QuiclyServer
             if (result.IsAdmitted)
             {
                 admittedSet.AddCore(slot);
-                sharedStatus[slot] = (byte)SendStatus.Admitted;
                 admitted++;
             }
             else
@@ -170,6 +221,7 @@ public sealed partial class QuiclyServer
         int startShard,
         int endShard,
         PeerSet set,
+        bool useDense,
         in SendHeader header,
         in SharedLease lease,
         int length,
@@ -183,10 +235,60 @@ public sealed partial class QuiclyServer
         Array.Clear(localRejectedBits);
         admitted = 0;
         rejected = 0;
-        int[] peerShard = _peerShard;
-        PeerSlot[] slots = _slots;
         byte[] sharedStatus = _sharedStatus;
         SharedLeaseTable sharedLeases = _sharedLeases;
+
+        if (useDense && _shards is { } shards)
+        {
+            ulong[] setWords = set.WordsArray;
+            for (int s = startShard; s < endShard; s++)
+            {
+                ShardLane lane = shards[s];
+                if (Volatile.Read(ref lane.Work.HasPendingAdds) != 0)
+                {
+                    DrainShardPendingAdds(s, lane);
+                }
+
+                int count = lane.Owner.DenseCount;
+                int[] denseSlots = lane.DenseSlots;
+                QuiclyPeer[] densePeers = lane.DensePeers;
+                for (int i = 0; i < count; i++)
+                {
+                    int slot = denseSlots[i];
+                    if ((setWords[slot >> 6] & (1UL << (slot & 63))) == 0)
+                    {
+                        continue;
+                    }
+
+                    QuiclyPeer peer = densePeers[i];
+                    if (peer is null || peer.IsDisposed)
+                    {
+                        localRejectedBits[slot >> 6] |= 1UL << (slot & 63);
+                        sharedStatus[slot] = (byte)SendStatus.NotConnected;
+                        rejected++;
+                        continue;
+                    }
+
+                    SendResult result = peer.SendShared(in header, sharedLeases, in lease, length, options);
+                    if (result.IsAdmitted)
+                    {
+                        localAdmittedBits[slot >> 6] |= 1UL << (slot & 63);
+                        admitted++;
+                    }
+                    else
+                    {
+                        localRejectedBits[slot >> 6] |= 1UL << (slot & 63);
+                        sharedStatus[slot] = (byte)result.Status;
+                        rejected++;
+                    }
+                }
+            }
+
+            return;
+        }
+
+        int[] peerShard = _peerShard;
+        PeerSlot[] slots = _slots;
 
         foreach (int slot in set)
         {
@@ -209,7 +311,6 @@ public sealed partial class QuiclyServer
             if (result.IsAdmitted)
             {
                 localAdmittedBits[slot >> 6] |= 1UL << (slot & 63);
-                sharedStatus[slot] = (byte)SendStatus.Admitted;
                 admitted++;
             }
             else

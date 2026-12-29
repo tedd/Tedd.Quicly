@@ -56,6 +56,38 @@ Rejected & reverted experiments: longer hybrid-signal spin ceiling (`+22–40 %`
 * `DrainPongs` / `RetrySendWaiters` / `FlushAll` / `PollSlot` / `PollWord`: **−100 %** (eliminated from profile)
 * Remaining CPU in `server.burst-512` is >80 % benchmark harness (`DirectTransport.SendDatagram` `ZeroMemoryNative` + `Parallel.For`) and Windows `QueryPerformanceCounter` (`MonotonicClock.NowMicros`).
 
+## Round 2: Fast Clocks & L3-Ordered MsQuic Execution (`a7a1a0a` → `2826434`, 2026-12-29)
+
+Follow-up DotNetLab campaign eliminating the per-packet `QueryPerformanceCounter` hotspot identified in Round 1 and tuning MsQuic's execution/datapath configuration and send fast paths (`3828075`, `3b38575`, `2826434`):
+
+5. **Coarse & Wave-Cached Clocks + Shard QPC Sampling (`3828075`) — `[ALG-06][JIT-03b][PAR-10]`**
+   * `CoarseMonotonicClock` (`QueryInterruptTime` `[SuppressGCTransition]` on Windows / `clock_gettime(CLOCK_MONOTONIC_COARSE)` on Linux / `TickCount64` fallback): **`3.50 ns/call` vs `30.41 ns/call` QPC (8.7× faster, 0 B alloc)**, epoch-locked `≤ MonotonicClock.Instance`, 128B-isolated cache struct. Used automatically for non-control data-plane receive timestamps when `Clock` is `MonotonicClock` (`PeerOptions.ExactReceiveTimestamps` opt-out; Control Ping/Pong stays exact; `VirtualClock` untouched).
+   * `CachedClock`: **`0.58 ns/call` `Volatile.Read` (52× faster, 0 B alloc)**, auto-refreshed once per `QuiclyServer.PollAll`/`FlushAll` wave when configured on `ServerOptions.PeerOptions.Clock`.
+   * `AdaptiveShardExecutor`: skips QPC worker timing on spilled and relaxed waves, sampling 1-in-4 on steady confined waves.
+6. **L3-Ordered `MsQuicExecutionConfig`, Partition Open & Send Fast Paths (`3b38575`, `2826434`) — `[PAR-05b][JIT-01/03b]`**
+   * `MsQuicExecutionConfig.CreateAdaptive` (`QUIC_PARAM_GLOBAL_EXECUTION_CONFIG`, NativeAOT `[LibraryImport]` Windows/Linux topology probe) auto-applied before first `RegistrationOpen` via `MsQuicApi.AutoConfigureExecution` / `TryConfigureExecution`.
+   * Default safe posture: **all physical performance cores excluding Core 0**, ordered with `L3[0]` physical P-cores first (`[2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30]` on dual-CCD 16C/32T), OS ideal-processor hints (`Flags = NONE`, no hard-affinity starvation under co-tenant load), `PollingIdleTimeoutUs = 250` µs, safe no-op fallback on tiny/constrained hosts (`< 4` physical cores or `≤ 2` allowed logical CPUs).
+   * Dedicated single-tenant servers may opt into `affinitize: true` (and/or `singleL3DomainOnly: true`).
+   * Added `MsQuicConnection(registration, partitionIndex, events)` (`ConnectionOpenInPartition` on MsQuic 2.5+) and `MsQuicTransport` single-segment send fast paths, cached native send function pointers, pre-validated `SendDatagramUnchecked`/`SendUnchecked`, and cold `[DoesNotReturn]` throw helpers (keeping ADR 0002: no `[SuppressGCTransition]` on MsQuic API calls).
+
+### Round 2 Confirmatory Results (`a7a1a0a` → `2826434`, 10-block paired fresh-process, `affinity_mode: "none"`)
+
+| Scenario | `v0.2.6` (`a7a1a0a`) | Round 2 (`2826434`) | Speedup / Delta | Thread CPU cycles | Alloc delta | Evidence |
+|---|---:|---:|---:|---:|---:|---|
+| `server.msquic-rtt-1` (64 B real MsQuic RTT) | 111.18 µs | **74.03 µs** | **1.50×–1.52× (−34.0 %)** | −33.3 % | 0 B | `p=1.74e-5`, SNR 8.2 (`build-cmp-49e127fe...`) |
+| `server.msquic-64` (64 peers, real MsQuic) | 950.2 µs | **912.6 µs** | **−3.5 %** (`1.20×` in probe) | −1.1 % | 0 B | Zero regression (`build-cmp-95c3a988...`; probe `1 990 → 1 656 µs`) |
+| `server.msquic-16` (16 peers, real MsQuic) | 889.5 µs | **859.9 µs** | **−1.9 %** (`1.05×` in probe) | −3.4 % | 0 B | Zero regression (`build-cmp-95c3a988...`; probe `1 107 → 1 050 µs`) |
+| `server.msquic-stream64k` (64 KiB stream) | 11.56 ms | **11.59 ms** | **−0.8 % geom** (`+10.4 %` in probe) | −0.7 % | 0 B | Probe `168.9 → 186.5 MiB/s` (`build-cmp-fed57fa4...`) |
+| `server.burst-512` (512 peers, 32 shards) | 2.65 ms (1.61 ms scr) | **2.31 ms (1.47 ms scr)** | **−6.1 % to −11.7 %** | −10.2 % | 0 B | Pass 6 screen `p=0.002` + 10-block (`build-cmp-af6aaf7d...`) |
+| `server.dense-64` (64 active peers) | 777.6 µs | **599.8 µs** | **−18.5 %** | −16.7 % | 0 B | `build-cmp-af6aaf7d...` |
+| `core.ordered64-e2e` / `core.packed64-e2e` | 115.6 / 95.3 µs | **91.9 / 94.3 µs** | **−16.5 % / −2.2 %** | −19.5 / −3.2 % | 0 B | Zero regression (`build-cmp-7c331801...`) |
+| Clock read (`Monotonic` → `Coarse` / `Cached`) | 30.41 ns | **3.50 ns / 0.58 ns** | **8.7× / 52×** | — | 0 B | Standalone microbenchmark |
+
+### Rejected Round 2 Experiments
+* **`ReservedRioEnabled` (MsQuic RIO):** threw access violation (`0xC0000005`) inside `msquic.dll` 2.5.12 on Windows 11 Schannel — rejected.
+* **Single-L3 7-core MsQuic default:** regressed `server.msquic-64` by `+69.9 %` (`p=0.0184`, `build-cmp-06c0b699...`) and cut `Stream64K` to `85 MiB/s` due to 4.5× fewer partitions than stock MsQuic — replaced by all-physical non-Core-0 L3-ordered default (`15` partitions on 16C/32T).
+* **Hard `AFFINITIZE` by default:** collapsed under co-tenant host CPU load when Windows could not migrate polling threads off occupied cores — kept as an opt-in (`affinitize: true`) for dedicated bare-metal servers where it measured **50.5–58.8 µs RTT p50 (2.45×–2.85×)** and **272–282 MiB/s Stream64K (+78–85 %)**.
+
 ## L3 Placement Contrast, Spillover, Dynamic Transitions & Contention
 
 ### 16 Shards · 256 Peers (`PlacementBench`)

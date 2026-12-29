@@ -230,6 +230,36 @@ flag and 2.92 / 3.01 µs with it; neither this run nor the review's alternating 
   containers, PROTOCOL §2.2, already removes most small-datagram bursts). Revisit on a real network (pacing, GSO).
 * Keep the ARCHITECTURE §7 defaults (LOW_LATENCY, pacing, CUBIC): the review's profile comparison supports LOW_LATENCY,
   and the throughput figures are loopback ceilings set by MsQuic's per-packet CPU, for capacity planning rather than tuning.
-* No optimisation round (nothing moves to `benchmarks/Tedd.Quicly.Archive`): the transport adds no allocation, its CPU
-  cost is not separable from MsQuic's, and the review fixes left the hot paths unchanged apart from reading the packed
-  datagram capability once per send.
+* No optimisation round (nothing moves to `benchmarks/Tedd.Quicly.Archive`) was needed for the transport framing itself: the
+  transport adds no allocation and its CPU cost was below MsQuic's scheduling overhead.
+
+## 6. Round 2 MsQuic Execution & Send Fast Paths (`3b38575`, `2826434`, 2026-12-29)
+
+While the transport's own managed wrapper allocates 0 B/op, stock MsQuic spawns unpinned worker/datapath threads across
+Core 0 and both CCDs with `PollingIdleTimeoutUs = 0`, paying OS wakeup latency (~111–145 µs loopback RTT) and Core 0 DPC
+jitter. Round 2 added:
+
+* **`MsQuicExecutionConfig` (`QUIC_PARAM_GLOBAL_EXECUTION_CONFIG`):** NativeAOT-compatible `[LibraryImport]` Windows/Linux
+  L3 + physical P-core topology probe, automatically applied before the first `MsQuicRegistration` opens
+  (`MsQuicApi.AutoConfigureExecution = true`, configurable per registration or via `MsQuicTransportOptions.ExecutionConfig`).
+  Default posture on hosts with ≥ 4 physical cores and > 2 allowed logical CPUs: **all physical performance cores excluding
+  Core 0**, ordered with `L3[0]` physical P-cores first (keeping low-to-medium peer counts split off `QuiclyServer`'s
+  last-L3 shard domain while scaling high peer counts across all physical cores), OS ideal-processor hints (`Flags = NONE`,
+  avoiding hard-affinity starvation on shared hosts), and `PollingIdleTimeoutUs = 250` µs. Returns a safe no-op (`Default`)
+  on tiny or constrained hosts.
+* **Partition connection open & send fast paths:** `MsQuicConnection(registration, partitionIndex, events)`
+  (`ConnectionOpenInPartition` on MsQuic 2.5+), cached native `_datagramSend` / `_streamSend` function pointers,
+  single-segment (`count == 1`) `SendDatagram`/`SendStream` fast paths with pre-validated `SendDatagramUnchecked` /
+  `SendUnchecked`, and cold `[DoesNotReturn]` throw helpers (preserving ADR 0002: no `[SuppressGCTransition]` on MsQuic calls).
+
+Measured on AMD Ryzen 9 5950X (16C/32T, 2× 32 MiB L3, Windows 11 25H2, .NET 11.0.1, `msquic.dll` 2.5.12):
+
+| Workload | Baseline (`v0.2.6`) | Adaptive default (`2826434`) | Dedicated bare-metal opt-in (`affinitize: true`) | Alloc delta |
+|---|---:|---:|---:|---:|
+| `server.msquic-rtt-1` (10-block confirmatory) | 111.2 µs | **74.0 µs (1.50×–1.52×, `p=1.74e-5`)** | **50.5–58.8 µs p50 (2.45×–2.85×)** | 0 B |
+| `server.msquic-16` (16 peers) | 889.5 µs (probe 1 107 µs) | **859.9 µs (probe 1 050 µs, 1.05×)** | **1.54× faster** | 0 B |
+| `server.msquic-64` (64 peers) | 950.2 µs (probe 1 990 µs) | **912.6 µs (probe 1 656 µs, 1.20×)** | **1.43× faster** | 0 B |
+| `server.msquic-stream64k` (64 KiB stream) | 168.9 MiB/s (probe) | **186.5–191.6 MiB/s (+10.4 %)** | **272–282 MiB/s (+78–85 %)** | 0 B |
+
+`ReservedRioEnabled` was also tested and rejected after triggering `0xC0000005` access violations inside `msquic.dll` 2.5.12.
+See [server.md](server.md) for the full 10-block confirmatory evidence IDs and rejected configuration experiments.

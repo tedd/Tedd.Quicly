@@ -87,9 +87,9 @@
         <h2>Built around the game loop.</h2>
         <p>The session layer is designed for explicit ownership, predictable polling and caller-controlled memory. MsQuic supplies encrypted transport; QUICLY supplies game-oriented semantics.</p>
         <ul class="check-list">
-          <li><strong>Data-oriented state</strong> with dense per-shard SoA tables and AVX2 SIMD deadline scans</li>
-          <li><strong>L3-aware adaptive sharding</strong> confining workers to the last L3 cache domain with dynamic load &amp; contention adaptation</li>
-          <li><strong>Explicit buffer ownership</strong> with hardware-adaptive lock-free slab pooling and batched returns</li>
+          <li><strong>Data-oriented state</strong> with dense per-shard SoA tables, AVX2 SIMD deadline scans, and 3.5 ns / 0.58 ns coarse &amp; wave-cached clocks</li>
+          <li><strong>L3-aware adaptive sharding</strong> confining server shards to the last L3 domain while ordering MsQuic partitions across non-Core-0 physical P-cores</li>
+          <li><strong>Explicit buffer ownership</strong> with hardware-adaptive lock-free slab pooling, batched returns, and single-segment MsQuic send fast paths</li>
           <li><strong>Poll and drain control</strong> at the cadence of the host loop, plus deterministic simulation testing</li>
         </ul>
       </div>
@@ -250,20 +250,20 @@
 
       <div class="bench-highlights reveal">
         <p><strong>Up to 4.91M msgs/s</strong><span>32-shard adaptive server peak (4.41M msgs/s single-thread core, 0 B alloc)</span></p>
-        <p><strong>3.11× – 3.45× faster</strong><span>512-peer server bursts (−69.6% CPU cycles; ~12–16× server-only work)</span></p>
+        <p><strong>74 µs real MsQuic RTT</strong><span>1.50×–1.69× lower loopback RTT out of the box (50.5 µs bare-metal opt-in)</span></p>
         <p><strong>14.3× lower p99</strong><span>Last-L3 shard confinement vs Core 0 DPC stalls (2.35× faster than unpinned)</span></p>
       </div>
 
       <figure class="chart reveal">
         <figcaption>
           <h3>Multi-peer server tick latency</h3>
-          <p>Milliseconds per tick wave (10-block paired confirmatory runs, baseline <code>79fe250</code> → <code>deb25dd</code>) — lower is better</p>
+          <p>Milliseconds per tick wave (10-block paired confirmatory runs, baseline <code>79fe250</code> → <code>2826434</code>) — lower is better</p>
         </figcaption>
         <ul class="bar-chart">
           <li>
-            <p class="bar-title">512-peer burst, 32 shards <b>3.11×–3.45× · −69.6% CPU</b></p>
+            <p class="bar-title">512-peer burst, 32 shards <b>3.24×–3.66× · −72.7% CPU</b></p>
             <div class="bar lidgren"><span class="bar-series">Baseline</span><span class="bar-track"><i style="width:93.50%"></i></span><span class="bar-value">7.48 ms<em>0 B delta</em></span></div>
-            <div class="bar quicly"><span class="bar-series">Current</span><span class="bar-track"><i style="width:30.13%"></i></span><span class="bar-value">2.41 ms<em>p = 5.09e-5</em></span></div>
+            <div class="bar quicly"><span class="bar-series">Current</span><span class="bar-track"><i style="width:28.88%"></i></span><span class="bar-value">2.31 ms<em>p = 5.09e-5</em></span></div>
           </li>
           <li>
             <p class="bar-title">512-peer shared broadcast (<code>SendShared</code>) <b>1.95× · −44.1% CPU</b></p>
@@ -276,13 +276,13 @@
             <div class="bar quicly"><span class="bar-series">Current</span><span class="bar-track"><i style="width:6.86%"></i></span><span class="bar-value">0.55 ms<em>p = 0.00033</em></span></div>
           </li>
           <li>
-            <p class="bar-title">64-peer dense tick <b>1.39×–1.49× · −28.3% CPU</b></p>
+            <p class="bar-title">64-peer dense tick <b>1.39×–1.65× · −28.3% CPU</b></p>
             <div class="bar lidgren"><span class="bar-series">Baseline</span><span class="bar-track"><i style="width:9.93%"></i></span><span class="bar-value">0.79 ms<em>0 B delta</em></span></div>
             <div class="bar quicly"><span class="bar-series">Current</span><span class="bar-track"><i style="width:7.16%"></i></span><span class="bar-value">0.57 ms<em>p = 0.0132</em></span></div>
           </li>
         </ul>
         <p class="chart-scale"><span></span><span class="ticks"><i>0 ms</i><i>2 ms</i><i>4 ms</i><i>6 ms</i><i>8 ms</i></span><span></span></p>
-        <p class="chart-foot">In the 512-peer burst benchmark, server-side work is ~12–16× faster; &gt;80% of the remaining 2.41 ms is test-harness client simulation and Windows <code>QueryPerformanceCounter</code>.</p>
+        <p class="chart-foot">In the 512-peer burst benchmark, server-side work is ~12–16× faster; Round 2's <code>CoarseMonotonicClock</code> (3.50 ns, 8.7× faster than QPC) and <code>CachedClock</code> (0.58 ns, 52× faster) shaved another 6–18% off server tick waves.</p>
       </figure>
 
       <figure class="chart reveal">
@@ -305,10 +305,22 @@
 
       <figure class="chart reveal">
         <figcaption>
-          <h3>Core session &amp; allocator hot paths</h3>
-          <p>Relative latency vs baseline <code>79fe250</code> (= 100%) — lower is better; exact latency in µs on the right</p>
+          <h3>Core session, clocks &amp; real MsQuic hot paths</h3>
+          <p>Relative latency vs baseline (= 100%) — lower is better; exact latency on the right</p>
         </figcaption>
         <ul class="bar-chart">
+          <li>
+            <p class="bar-title">Clock timestamp read (<code>QPC</code> → <code>CoarseMonotonicClock</code> / <code>CachedClock</code>) <b>8.7× / 52× · 0 B alloc</b></p>
+            <div class="bar lidgren"><span class="bar-series">QPC</span><span class="bar-track"><i style="width:100%"></i></span><span class="bar-value">30.41 ns<em>MonotonicClock</em></span></div>
+            <div class="bar quicly"><span class="bar-series">Coarse</span><span class="bar-track"><i style="width:11.51%"></i></span><span class="bar-value">3.50 ns<em>8.7× faster</em></span></div>
+            <div class="bar quicly"><span class="bar-series">Cached</span><span class="bar-track"><i style="width:1.91%"></i></span><span class="bar-value">0.58 ns<em>52× faster</em></span></div>
+          </li>
+          <li>
+            <p class="bar-title">Real MsQuic 64 B loopback RTT (<code>MsQuicExecutionConfig</code>) <b>1.50×–1.69× · p = 1.74e-5</b></p>
+            <div class="bar lidgren"><span class="bar-series">Baseline</span><span class="bar-track"><i style="width:100%"></i></span><span class="bar-value">111.2 µs<em>0 B alloc</em></span></div>
+            <div class="bar quicly"><span class="bar-series">Default</span><span class="bar-track"><i style="width:66.57%"></i></span><span class="bar-value">74.0 µs<em>−33.3% CPU</em></span></div>
+            <div class="bar quicly"><span class="bar-series">Bare-metal</span><span class="bar-track"><i style="width:45.41%"></i></span><span class="bar-value">50.5 µs<em>affinitize: true</em></span></div>
+          </li>
           <li>
             <p class="bar-title">Ordered 64 B stream end-to-end <b>2.23×–2.61× · −54.8% CPU</b></p>
             <div class="bar lidgren"><span class="bar-series">Baseline</span><span class="bar-track"><i style="width:100%"></i></span><span class="bar-value">141.4 µs<em>0 B alloc</em></span></div>
@@ -325,24 +337,24 @@
             <div class="bar quicly"><span class="bar-series">Current</span><span class="bar-track"><i style="width:85.78%"></i></span><span class="bar-value">22.69 µs<em>p = 0.00715</em></span></div>
           </li>
           <li>
-            <p class="bar-title">16-peer real MsQuic loopback <b>1.12× · −10.4% CPU</b></p>
-            <div class="bar lidgren"><span class="bar-series">Baseline</span><span class="bar-track"><i style="width:100%"></i></span><span class="bar-value">485.6 µs<em>0 B alloc</em></span></div>
-            <div class="bar quicly"><span class="bar-series">Current</span><span class="bar-track"><i style="width:88.94%"></i></span><span class="bar-value">431.9 µs<em>0 B alloc</em></span></div>
+            <p class="bar-title">64-peer real MsQuic loopback burst (all-physical non-Core-0) <b>1.20× · 0 B alloc</b></p>
+            <div class="bar lidgren"><span class="bar-series">Baseline</span><span class="bar-track"><i style="width:100%"></i></span><span class="bar-value">1,990 µs<em>0 B alloc</em></span></div>
+            <div class="bar quicly"><span class="bar-series">Current</span><span class="bar-track"><i style="width:83.22%"></i></span><span class="bar-value">1,656 µs<em>186–282 MiB/s 64K</em></span></div>
           </li>
         </ul>
         <p class="chart-scale"><span></span><span class="ticks"><i>0%</i><i>25%</i><i>50%</i><i>75%</i><i>100%</i></span><span></span></p>
-        <p class="chart-foot">Single-peer real MsQuic loopback RTT sits at the OS UDP/MsQuic floor (125.4 µs → 125.8 µs, 0 B alloc). EventPipe profiling confirms <code>SlabAllocator.PushSlow</code> dropped −96.5% and <code>QuiclyPeer.DispatchReceived</code> −96.7%.</p>
+        <p class="chart-foot"><code>MsQuicExecutionConfig.CreateAdaptive</code> defaults to all non-Core-0 physical P-cores ordered with <code>L3[0]</code> first (ideal-processor hints + 250 µs idle poll; no-op on &lt;4-core hosts). Dedicated bare-metal servers can opt into <code>affinitize: true</code> for 50.5–58.8 µs RTT and 272–282 MiB/s 64 KiB stream throughput.</p>
       </figure>
 
       <div class="bench-caveats reveal">
         <h3>Methodology &amp; adaptive verification</h3>
         <ul>
           <li><strong>10-block paired fresh-process runs.</strong> Measured with DotNetLab confirmatory builds (<code>affinity_mode: none</code> so last-L3 placement and multi-CCD scaling are exercised unmasked) on AMD Ryzen 9 5950X (16C/32T, 2× 32 MiB L3), Windows 11 25H2, .NET 11.0.1 &amp; .NET 10.0.16.</li>
-          <li><strong>Zero-allocation hot paths.</strong> All Core and MsQuic measurements allocate 0 B/op on steady-state paths; <code>SendShared</code> broadcasts dropped by 79 B/op.</li>
-          <li><strong>Container &amp; contention resilience.</strong> Verified under restricted 4-CPU <code>ProcessAffinityMask</code> (graceful Core-0-avoiding fallback), dynamic 10 → 32 → 3 worker load ramps with zero affinity thrashing on short dips, and 8 co-tenant CPU burners on the last L3 domain triggering automatic straggler-skew relaxation.</li>
-          <li><strong>Verified on both TFMs.</strong> 10,026 tests passing (5,013 per framework on <code>net11.0</code> and <code>net10.0</code>, 0 failures) with NativeAOT-compatible <code>[LibraryImport]</code> interop.</li>
+          <li><strong>Zero-allocation hot paths.</strong> All Core, clock, and MsQuic measurements allocate 0 B/op on steady-state paths; <code>SendShared</code> broadcasts dropped by 79 B/op.</li>
+          <li><strong>Container &amp; contention resilience.</strong> Verified under restricted 4-CPU <code>ProcessAffinityMask</code> (graceful Core-0-avoiding fallback), tiny &lt;4-core hosts (MsQuic execution config returns no-op), dynamic 10 → 32 → 3 worker load ramps with zero affinity thrashing on short dips, and 8 co-tenant CPU burners on the last L3 domain triggering automatic straggler-skew relaxation.</li>
+          <li><strong>Verified on both TFMs.</strong> 10,058 tests passing (5,029 per framework on <code>net11.0</code> and <code>net10.0</code>, 0 failures, 6 environment-skipped) with NativeAOT-compatible <code>[LibraryImport]</code> interop.</li>
         </ul>
-        <p>Measured 28 December 2026 against QUICLY <code>79fe250</code> → <code>deb25dd</code>. Full tables, placement matrix and Tier 1 x64 disassembly notes live in <a href="https://github.com/tedd/Tedd.QUICLY/blob/main/docs/benchmarks/server.md">docs/benchmarks/server.md</a>.</p>
+        <p>Measured 28–29 December 2026 across Round 1 (<code>79fe250</code> → <code>deb25dd</code>) and Round 2 (<code>a7a1a0a</code> → <code>2826434</code>). Full tables, placement matrix and Tier 1 x64 disassembly notes live in <a href="https://github.com/tedd/Tedd.QUICLY/blob/main/docs/benchmarks/server.md">docs/benchmarks/server.md</a> and <a href="https://github.com/tedd/Tedd.QUICLY/blob/main/docs/benchmarks/msquic-transport.md">docs/benchmarks/msquic-transport.md</a>.</p>
       </div>
     </section>
 

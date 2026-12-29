@@ -79,20 +79,36 @@ alongside a lock-free hardware-adaptive `SlabAllocator` and zero-allocation core
 * **Dense SoA, AVX2 SIMD & batched slab returns:** dense per-shard SoA peer/deadline arrays with `Vector256<long>`
   deadline scans, batched `[ThreadStatic]` receive-lease returns via `SlabAllocator.ReturnMany`, hardware-adaptive
   slab shard counts (`Clamp(RoundUpToPowerOf2(ProcessorCount >> 1), 8, 32)`), and compact Tier 1 JIT codegen.
+* **Fast monotonic clocks (`CoarseMonotonicClock` & `CachedClock`):** `CoarseMonotonicClock` reads OS coarse
+  monotonic ticks (`QueryInterruptTime` `[SuppressGCTransition]` on Windows / `CLOCK_MONOTONIC_COARSE` on Linux,
+  **3.50 ns — 8.7× faster** than QPC's 30.41 ns, epoch-locked `≤ MonotonicClock`) and is used automatically for
+  data-plane receive timestamps (Control Ping/Pong stays exact; opt out via `PeerOptions.ExactReceiveTimestamps`).
+  `CachedClock` provides a **0.58 ns (52× faster)** wave-cached clock that `QuiclyServer` auto-refreshes once per
+  `PollAll`/`FlushAll` wave.
+* **L3-ordered MsQuic execution & send fast paths (`MsQuicExecutionConfig`):** auto-configures
+  `QUIC_PARAM_GLOBAL_EXECUTION_CONFIG` before the first registration across all non-Core-0 physical P-cores
+  (ordering `L3[0]` first so low-to-medium peer counts stay split from `QuiclyServer`'s `L3[^1]` shards while
+  high-peer bursts scale across all physical cores, using ideal-processor hints + 250 µs idle polling; safe no-op
+  on `<4`-core / constrained hosts; opt into `affinitize: true` for dedicated bare-metal servers), plus
+  `ConnectionOpenInPartition` (MsQuic 2.5+) and single-segment `MsQuicTransport` send fast paths.
 
 Measured with 10-block paired fresh-process DotNetLab confirmatory runs (`affinity_mode: none`, AMD Ryzen 9 5950X
-16C/32T, 2× 32 MiB L3 CCDs, Windows 11 25H2, .NET 11.0.1 / 10.0.16, baseline `79fe250` → `deb25dd`):
+16C/32T, 2× 32 MiB L3 CCDs, Windows 11 25H2, .NET 11.0.1 / 10.0.16, Round 1 `79fe250` → `deb25dd` + Round 2 `a7a1a0a` → `2826434`):
 
 | Workload | Baseline | Current | Speedup | Thread CPU cycles | Alloc delta |
 |---|---:|---:|---:|---:|---:|
-| `server.burst-512` (512 peers, 32 shards) | 7.48 ms | **2.41 ms** | **3.11×–3.45×** | −69.6 % | 0 B |
+| `server.burst-512` (512 peers, 32 shards) | 7.48 ms | **2.31 ms** | **3.24×–3.66×** | −72.7 % | 0 B |
 | `core.ordered64-e2e` (64 B ordered stream) | 141.37 µs | **63.41 µs** | **2.23×–2.61×** | −54.8 % | 0 B |
 | `server.broadcast-512` (512-peer `SendShared`) | 1.642 ms | **0.842 ms** | **1.95×** | −44.1 % | −79 B/op |
 | `server.sparse-1024` (1 024 peers, sparse active) | 0.947 ms | **0.549 ms** | **1.73×** | −42.1 % | 0 B |
 | `core.slab-mt-16` (16-thread `SlabAllocator`) | 17.34 µs | **10.52 µs** | **1.65×** | — | 0 B |
-| `server.dense-64` (64 active peers) | 0.794 ms | **0.573 ms** | **1.39×–1.49×** | −28.3 % | 0 B |
+| `server.msquic-rtt-1` (64 B real MsQuic RTT) | 111.2 µs (125.4 µs R1) | **74.0 µs** | **1.50×–1.69×** | −33.3 % | 0 B |
+| `server.dense-64` (64 active peers) | 0.794 ms | **0.573 ms** | **1.39×–1.65×** | −28.3 % | 0 B |
 | `core.packed64-e2e` (64 B packed datagrams) | 26.45 µs | **22.69 µs** | **1.17×** (4.41M msgs/s) | −14.0 % | 0 B |
-| `server.msquic-16` (16 peers over real MsQuic) | 485.6 µs | **431.9 µs** | **1.12×** | −10.4 % | 0 B |
+| `server.msquic-16` / `64` (16 & 64 peers, real MsQuic) | 485.6 µs / 1 990 µs | **423 µs / 1 656 µs** | **1.15× / 1.20×** | −13.4 % | 0 B |
+| Clock read (`MonotonicClock` → `Coarse` / `Cached`) | 30.41 ns | **3.50 ns / 0.58 ns** | **8.7× / 52×** | — | 0 B |
+
+On dedicated single-tenant bare-metal servers, opting into `MsQuicExecutionConfig.CreateAdaptive(pollingIdleTimeoutUs: 500, affinitize: true)` further cuts real MsQuic loopback RTT to **50.5–58.8 µs (2.45×–2.85×)** and raises 64 KiB stream throughput from 153 to **272–282 MiB/s (+78–85 %)** (default ideal-processor mode reaches **186.5–191.6 MiB/s** with zero co-tenant starvation).
 
 **L3 placement contrast (16 shards, 256 peers, `PlacementBench`):**
 

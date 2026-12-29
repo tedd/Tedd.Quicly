@@ -43,6 +43,7 @@ Application channels are declared once in a `ChannelTable`; both sides MUST hold
 | `Priority` | 0 (lowest) … 255 (highest); default 128 |
 | `MaxMessageSize` | bytes of *raw* payload; default 1 200 for unreliable, 64 KiB for reliable, 16 MiB for Bulk |
 | `QueueLimitBytes`, `ExpiryMicros`, `MaxKeys`, `MaxReassemblies`, `MaxGroups` | resource limits, see §7 |
+| `FlushWindowMicros`, `HoldUntilFlushWindow`, `CoalesceOnSend`, `AutoFlushOnFull`, `AutoFlushBytes`, `ExpiryFromSend`, `DropWhenBlocked` | sender-local scheduling knobs (§4.5); **not** part of the canonical hash or wire format |
 
 Canonical encoding (for the hash, and sent by the server on request): `count varint`, then per channel in
 ascending id order: `id varint, mode u8, flags u8 (bit0 keyed, bit1 seq32, bit2 fragmentation, bit3
@@ -430,25 +431,23 @@ slot is freed at the same event, because no further state will ever be reported.
 
 ### 4.5 Scheduling
 
-* Buffered sends are transmitted only by `Flush()` (or when a container/group fills, or together with an
-  `Immediate` send for the same peer). `AutoFlushInterval` is 0 by default; hosts without a tick MAY set a
-  timer, which then acts as the game thread.
-* `Immediate` = eligible for transmission now, together with whatever is already buffered for that peer; it
-  bypasses only the batching delay. Congestion control and pacing still apply.
-* Expiry is evaluated at scheduling time, never after hand-off. A message's expiry measures **how long the
+* Buffered sends are transmitted by `Flush()`, when a channel's sender-local `FlushWindowMicros` / `SendMode.Windowed` (`SendOptions.MaxDelayMicros`) deadline elapses (`FlushDue()`), when `AutoFlushOnFull` triggers on a filled transmission unit (`AutoFlushBytes` or mode default), or opportunistically together with an `Immediate` send for the same peer unless the channel sets `HoldUntilFlushWindow = true`. `AutoFlushInterval` is 0 by default; hosts without a tick MAY set a timer, which then acts as the game thread. Keyed `UnreliableSequenced` channels may enable sender-local `CoalesceOnSend` so newer queued values replace unsent older values for the same key (`Superseded`).
+* `Immediate` = eligible for transmission now, together with whatever non-held channels are already buffered for that peer; it
+  bypasses only the batching delay (including opening a `ReliableUnordered` group stream immediately and flushing `RequestResponse` requests/responses). Congestion control and pacing still apply.
+* Expiry is evaluated at scheduling time, never after hand-off. By default, a message's expiry measures **how long the
   scheduler has held it back**, not its age since the send call: the clock starts at the first scheduler pass
   after the message was admitted (the next `Flush`, or the pass an `Immediate` send runs), that pass never
   expires it, and a later pass drops it when more than its expiry has elapsed since the first one. What holds a
   message back across passes is the send cap, datagrams being unavailable, a stream that is blocked or still
   starting, or the group interval. A message that is sent in its first pass is therefore never expired, however
   long the host took between the send call and the `Flush` — a long frame, a slow server tick, or a peer that
-  was not polled do not drop it. Time before the first pass is not counted; a host that needs a hard age limit
-  from the send call cancels the message (`TryCancel`) instead. (Implementations that counted expiry from
-  admission, against the clock stamp of their last pass, dropped every `UnreliableSequenced` message whenever
-  that stamp was older than the expiry; the rule above replaces that and changes nothing on the wire.)
-  Default `Expiry` is 0 (none) for reliable channels and 2× the flush interval for `UnreliableSequenced`.
+  was not polled do not drop it. A sender that needs a hard age limit from the send call itself MAY opt in per
+  channel (`ChannelOptions.ExpiryFromSend = true`) or per send (`SendOptions.ExpiryFromSend = true`), which
+  anchors expiry at admission time instead (wire-transparent). Default `Expiry` is 0 (none) for reliable channels
+  and 2× the flush interval for `UnreliableSequenced`.
 * Unreliable datagrams are submitted with cancel-on-blocked semantics (`PeerOptions.DropWhenBlocked`, default
-  on, and only on a transport that honours the flag): a datagram the transport cannot send immediately is
+  on, overridable per channel via `ChannelOptions.DropWhenBlocked` and per send via `SendOptions.DropWhenBlocked`,
+  and only on a transport that honours the flag): a datagram the transport cannot send immediately is
   dropped instead of queueing behind congestion. Its send completes `Expired`, and it is counted in
   `TransportCanceled` (per channel, one per message) and `DatagramsCanceled` (per peer, one per datagram) —
   **not** in the channel's `Expired` counter, which counts only messages that expired before hand-off. The

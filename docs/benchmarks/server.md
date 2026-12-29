@@ -106,3 +106,24 @@ Follow-up DotNetLab campaign eliminating the per-packet `QueryPerformanceCounter
 * **Restricted 4-CPU `ProcessAffinityMask = 0x0F`:** discovered `Logical=4, Physical=2, L3Domains=1`; `SelectShardPlacement(4)` confines to `[0xF]`; `SelectShardPlacement(8)` (`PopCount < shardCount`) falls back to `[0xE]` avoiding Core 0 (`1.61M msgs/s`).
 * **Load transitions & hysteresis:** 64 active peers → 10 workers confined to `L3[1]`; 512 active peers → 32 workers with multi-L3 spillover; brief 8-tick dip (< hysteresis 16) → `0` affinity updates; sustained cool-down → contracts cleanly to 3 physical-core workers on `L3[1]`.
 * **Loaded-host co-tenant contention:** with 8 busy CPU burners pinned to `L3[1]` (`0xFFFF0000`), `AdaptiveShardExecutor.UpdateContentionAdaptation` detected worker straggler skew and relaxed placement (`Relaxed = true`).
+
+## Autonomous Coordinator & High-Resolution Flush-Window Precision (2026-12-29)
+
+To support bounded sub-tick flush windows (`ChannelOptions.FlushWindowMicros`, `SendMode.Windowed`,
+`HoldUntilFlushWindow`) and zero-poll-loop autonomous servers (`ServerShardOptions.AutonomousCoordinator = true`)
+without mutating process-wide Windows timer resolution (`timeBeginPeriod`), `HybridShardSignal.WaitUntilMicros`
+combines a <500 µs spin with a NativeAOT `[LibraryImport("kernel32.dll")]` `CREATE_WAITABLE_TIMER_HIGH_RESOLUTION`
+waitable timer and a manual-reset Win32 event (`WaitForMultipleObjects`).
+
+Measured across **5 fresh-process runs × 50 samples each** on AMD Ryzen 9 5950X, Windows 11 Pro 25H2 (default
+15.6 ms system timer tick), .NET 11.0.1:
+
+| Measurement (2.0 ms target flush window) | p50 (min–max across 5 runs) | p95 | p99 | Notes |
+|---|---:|---:|---:|---|
+| Standard .NET `ManualResetEventSlim.Wait(2)` | **15,557 µs** (15,537–15,566 µs) | 16,121 µs | 16,168 µs | Quantized to Windows 15.6 ms system tick (+13.56 ms overshoot) |
+| **`QuiclyServer` `AutonomousCoordinator` + 2 ms `HoldUntilFlushWindow` (end-to-end real MsQuic loopback)** | **2,383 µs** (2,280–2,504 µs) | **2,530 µs** | **2,581 µs** | **6.5× closer to 2.0 ms target (−84.7 % overshoot)**, includes real QUIC loopback RTT + high-res waitable timer, no `timeBeginPeriod` |
+
+In the same 5-run campaign, full `QuiclyServer` `AdaptiveAutonomous` + `AutonomousCoordinator = true` reliable ordered
+RPCs (`SendRequestAsync(..., SendOptions.Immediate)` + `Respond(..., SendOptions.Immediate)`) measured **93.4 µs p50**
+(62.0–98.9 µs; **76.2 µs** bare-metal `affinitize: true`) over real MsQuic loopback (see
+[msquic-transport.md](msquic-transport.md) §7).

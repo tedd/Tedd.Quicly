@@ -795,3 +795,30 @@ Part of the adaptive server & core campaign (`79fe250` → `deb25dd`, Ryzen 9 59
 * **Results (single-threaded end-to-end, 0 B allocated):**
   * `core.ordered64-e2e`: `141.37 µs → 63.41 µs` (**2.23×–2.61× faster**, −54.8 % thread cycles; 92.4 % of remaining CPU is `SimulatedTransport.CopySegments`).
   * `core.packed64-e2e`: `26.45 µs → 22.69 µs` (**1.17× faster**, `p = 0.00715`, −14.0 % thread cycles — **4.41M msgs/s**).
+
+## Low-latency scheduling, send coalescing & zero-hop reflexes (2026-12-29)
+
+`benchmarks/Tedd.Quicly.Benchmarks/Session/LowLatencyBench.cs` measures the low-latency scheduling,
+send-side coalescing, auto-flush, immediate RPC, and zero-hop direct datagram paths over a zero-delay
+`SimulatedTransport` link (`InProcessShortRunConfig`, BenchmarkDotNet v0.15.8, AMD Ryzen 9 5950X,
+Windows 11 25H2, .NET 11.0.1, X64 RyuJIT x86-64-v3), alongside a regression check on
+`SessionEndToEndBench.Unreliable64Packed` and `Ordered64` in the same session:
+
+```
+dotnet run -c Release -f net11.0 --project benchmarks/Tedd.Quicly.Benchmarks -- --filter '*LowLatencyBench*'
+dotnet run -c Release -f net11.0 --project benchmarks/Tedd.Quicly.Benchmarks -- --filter '*SessionEndToEndBench.Unreliable64Packed*' '*SessionEndToEndBench.Ordered64*'
+```
+
+| Benchmark | Workload | Mean | StdDev | Derived | Allocated |
+|---|---|---:|---:|---:|---:|
+| `LowLatencyBench.DirectReflexRoundTrip` | 100 × 64 B round trips via `TransportMessageHandler` + `TrySendDatagramDirect` (zero `Poll`, zero `Flush`) | **523.4 ns** (min 436.9 ns) | 77.21 ns | **1.91 M RTT/s** | **0 B** |
+| `LowLatencyBench.CoalesceOnSendWindowed` | 8 dense keys × 100 updates (`CoalesceOnSend = true`, 2 ms `HoldUntilFlushWindow`), then `FlushDue` + deliver | **119.3 ns / update** | 0.64 ns | **8.38 M updates/s** (800 → **1 packed datagram**, **100× reduction**) | **0 B** |
+| `LowLatencyBench.ImmediateRpcRoundTrip` | 16 sequential `SendRequestAsync(..., Immediate)` + `Respond(..., Immediate)` 64 B round trips on `ReliableOrdered` | **1,457.1 ns** | 48.05 ns | **686 k RPC/s** (vs 2,084 ns single buffered `RequestSingle`) | **0 B** |
+| `LowLatencyBench.AutoFlushDatagrams` | 100 × 64 B datagrams with `AutoFlushOnFull = true`, `AutoFlushBytes = 640` | **227.1 ns / msg** | 13.63 ns | **4.40 M msgs/s** | **0 B** |
+| `SessionEndToEndBench.Unreliable64Packed` (control) | 100 × 64 B packed datagrams | **239.0 ns** (med 228.5 ns) | 23.39 ns | **4.18 M msgs/s** (no regression vs 248.3 ns) | **0 B** |
+| `SessionEndToEndBench.Ordered64` (control) | 100 × 64 B ordered stream messages | **200.3 ns** | 0.97 ns | **4.99 M msgs/s** (faster than 263.1 ns baseline) | **0 B** |
+
+All four new paths allocate **0 B/op** in BenchmarkDotNet and are guarded continuously by
+`LowLatencyZeroAllocationTests` (`WindowedAllocation.AssertNone`). Real MsQuic loopback RTT and
+Windows high-resolution flush-window timer precision measurements are recorded in
+[msquic-transport.md](msquic-transport.md) §7 and [server.md](server.md).

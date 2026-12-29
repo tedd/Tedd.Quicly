@@ -22,9 +22,11 @@
     </a>
     <nav aria-label="Primary navigation">
       <a href="#modes">Delivery modes</a>
+      <a href="#scheduling">Scheduling</a>
       <a href="#architecture">Architecture</a>
       <a href="#benchmarks">Benchmarks</a>
       <a href="#status">Status</a>
+      <a href="https://github.com/tedd/Tedd.QUICLY/blob/main/docs/CAPABILITIES.md">Capabilities</a>
       <a href="https://github.com/tedd/Tedd.QUICLY">Source</a>
       <a class="nav-cta" href="#configure">Configure channels</a>
     </nav>
@@ -59,10 +61,10 @@
     </section>
 
     <section class="proof-strip" aria-label="Protocol summary">
-      <p><strong>6 modes</strong><span>Lossy, reliable and bulk delivery</span></p>
-      <p><strong>1–6 byte header</strong><span>Compact application framing</span></p>
-      <p><strong>1 UDP port</strong><span>Datagrams and streams together</span></p>
-      <p><strong>.NET 10 + 11</strong><span>Windows, Linux and macOS targets</span></p>
+      <p><strong>6 modes · 4 timing paths</strong><span>Buffered, windowed, immediate &amp; zero-hop</span></p>
+      <p><strong>41–58 µs real QUIC RTT</strong><span>Zero-hop direct reflex, 0 B alloc</span></p>
+      <p><strong>1–6 byte header</strong><span>Compact application framing on 1 UDP port</span></p>
+      <p><strong>10,128 tests passing</strong><span>.NET 10 + 11 · Windows, Linux &amp; macOS</span></p>
     </section>
 
     <section class="section-shell" id="modes">
@@ -81,6 +83,19 @@
       </div>
     </section>
 
+    <section class="section-shell" id="scheduling" style="padding-top: 0;">
+      <div class="section-intro reveal">
+        <div><p class="eyebrow">Low-latency scheduling</p><h2>Cache for a window,<br>or fire immediately.</h2></div>
+        <p>Every scheduling knob is sender-local and excluded from the wire table hash — tune batching, coalescing, auto-flush, expiry anchoring and zero-hop reflexes independently per channel. <a href="https://github.com/tedd/Tedd.QUICLY/blob/main/docs/CAPABILITIES.md" style="color: var(--aqua); font-weight: 600;">Read full capabilities guide ↗</a></p>
+      </div>
+
+      <div class="mode-grid">
+        <article class="mode-card reveal"><span class="mode-number">01</span><p class="mode-wire">WINDOWED + HOLD</p><h3>Bounded Flush Windows</h3><p>Set <code>FlushWindowMicros</code> or <code>SendOptions.Windowed</code> to batch within exact microsecond deadlines. <code>HoldUntilFlushWindow</code> isolates cached queues from unrelated immediate sends.</p></article>
+        <article class="mode-card featured reveal"><span class="mode-number">02</span><p class="mode-wire">O(1) COALESCING</p><h3>CoalesceOnSend &amp; AutoFlush</h3><p>Overwrite unsent queued keys in O(1) — collapsing 800 rapid updates into 1 packed datagram at 119.3 ns/update (8.38M/s) — or trigger <code>AutoFlushOnFull</code> the instant a packet fills.</p></article>
+        <article class="mode-card reveal"><span class="mode-number">03</span><p class="mode-wire">ZERO-HOP REFLEX</p><h3>Immediate RPC &amp; Direct Path</h3><p>Bypass tick batching with <code>SendOptions.Immediate</code> on datagrams and RPCs (54.8–72.4 µs), or opt into inline <code>RegisterTransportHandler</code> + <code>TrySendDatagramDirect</code> (41.0–57.7 µs RTT, 0 B alloc).</p></article>
+      </div>
+    </section>
+
     <section class="dark-section section-shell" id="architecture">
       <div class="architecture-copy reveal">
         <p class="eyebrow">Hot-path architecture</p>
@@ -88,9 +103,9 @@
         <p>The session layer is designed for explicit ownership, predictable polling and caller-controlled memory. MsQuic supplies encrypted transport; QUICLY supplies game-oriented semantics.</p>
         <ul class="check-list">
           <li><strong>Data-oriented state</strong> with dense per-shard SoA tables, AVX2 SIMD deadline scans, and 3.5 ns / 0.58 ns coarse &amp; wave-cached clocks</li>
-          <li><strong>L3-aware adaptive sharding</strong> confining server shards to the last L3 domain while ordering MsQuic partitions across non-Core-0 physical P-cores</li>
-          <li><strong>Explicit buffer ownership</strong> with hardware-adaptive lock-free slab pooling, batched returns, and single-segment MsQuic send fast paths</li>
-          <li><strong>Poll and drain control</strong> at the cadence of the host loop, plus deterministic simulation testing</li>
+          <li><strong>L3-aware adaptive sharding &amp; autonomous coordinator</strong> confining server shards to the last L3 domain, with NativeAOT Windows high-res waitable timers (2.38 ms vs 15.56 ms)</li>
+          <li><strong>Explicit buffer ownership</strong> with hardware-adaptive lock-free slab pooling, batched returns, lock-free direct datagram pool, and single-segment MsQuic send fast paths</li>
+          <li><strong>Poll, drain, event-driven &amp; zero-hop control</strong> via <code>QuiclyClient.WaitForWorkAsync</code>, <code>FlushDue</code>, inline <code>TransportMessageHandler</code>, and deterministic simulation testing</li>
         </ul>
       </div>
 
@@ -108,13 +123,18 @@
         <p>Both peers use the same immutable channel table. IDs, names, modes and options are validated before a session starts.</p>
       </div>
       <div class="code-window reveal" aria-label="Channel configuration example">
-        <div class="window-bar"><span></span><span></span><span></span><b>Channels.cs</b><button type="button" data-copy="var channels = ChannelTable.Create()&#10;    .Add(2, &quot;state&quot;, ChannelMode.UnreliableSequenced)&#10;    .Add(3, &quot;events&quot;, ChannelMode.ReliableUnordered)&#10;    .Add(4, &quot;world&quot;, ChannelMode.Bulk)&#10;    .Build();">Copy</button></div>
+        <div class="window-bar"><span></span><span></span><span></span><b>Channels.cs</b><button type="button" data-copy="var channels = ChannelTable.Create()&#10;    .Add(2, &quot;reflex&quot;, ChannelMode.UnreliableUnordered, o =&gt; o.Priority = 250)&#10;    .Add(3, &quot;state&quot;,  ChannelMode.UnreliableSequenced, o =&gt; {&#10;        o.Keyed = true; o.CoalesceOnSend = true;&#10;        o.FlushWindowMicros = 2_000; o.HoldUntilFlushWindow = true;&#10;        o.AutoFlushOnFull = true; o.ExpiryFromSend = true;&#10;    })&#10;    .Add(4, &quot;rpc&quot;,    ChannelMode.ReliableOrdered, o =&gt; o.RequestResponse = true)&#10;    .Add(5, &quot;world&quot;,  ChannelMode.Bulk)&#10;    .Build();">Copy</button></div>
         <pre><code><span class="code-keyword">var</span> channels = <span class="code-type">ChannelTable</span>.<span class="code-call">Create</span>()
-    .<span class="code-call">Add</span>(<span class="code-number">2</span>, <span class="code-string">"state"</span>,  <span class="code-type">ChannelMode</span>.UnreliableSequenced)
-    .<span class="code-call">Add</span>(<span class="code-number">3</span>, <span class="code-string">"events"</span>, <span class="code-type">ChannelMode</span>.ReliableUnordered)
-    .<span class="code-call">Add</span>(<span class="code-number">4</span>, <span class="code-string">"world"</span>,  <span class="code-type">ChannelMode</span>.Bulk)
+    .<span class="code-call">Add</span>(<span class="code-number">2</span>, <span class="code-string">"reflex"</span>, <span class="code-type">ChannelMode</span>.UnreliableUnordered, o =&gt; o.Priority = <span class="code-number">250</span>)
+    .<span class="code-call">Add</span>(<span class="code-number">3</span>, <span class="code-string">"state"</span>,  <span class="code-type">ChannelMode</span>.UnreliableSequenced, o =&gt; {
+        o.Keyed = <span class="code-keyword">true</span>; o.CoalesceOnSend = <span class="code-keyword">true</span>;
+        o.FlushWindowMicros = <span class="code-number">2_000</span>; o.HoldUntilFlushWindow = <span class="code-keyword">true</span>;
+        o.AutoFlushOnFull = <span class="code-keyword">true</span>; o.ExpiryFromSend = <span class="code-keyword">true</span>;
+    })
+    .<span class="code-call">Add</span>(<span class="code-number">4</span>, <span class="code-string">"rpc"</span>,    <span class="code-type">ChannelMode</span>.ReliableOrdered, o =&gt; o.RequestResponse = <span class="code-keyword">true</span>)
+    .<span class="code-call">Add</span>(<span class="code-number">5</span>, <span class="code-string">"world"</span>,  <span class="code-type">ChannelMode</span>.Bulk)
     .<span class="code-call">Build</span>();</code></pre>
-        <div class="code-caption"><span>CANONICAL TABLE HASH</span><span>PEER COMPATIBILITY CHECK</span><span>FAIL-FAST VALIDATION</span></div>
+        <div class="code-caption"><span>WIRE-INVARIANT SCHEDULING KNOBS</span><span>CANONICAL TABLE HASH</span><span>FAIL-FAST VALIDATION</span></div>
       </div>
     </section>
 
@@ -346,15 +366,73 @@
         <p class="chart-foot"><code>MsQuicExecutionConfig.CreateAdaptive</code> defaults to all non-Core-0 physical P-cores ordered with <code>L3[0]</code> first (ideal-processor hints + 250 µs idle poll; no-op on &lt;4-core hosts). Dedicated bare-metal servers can opt into <code>affinitize: true</code> for 50.5–58.8 µs RTT and 272–282 MiB/s 64 KiB stream throughput.</p>
       </figure>
 
+      <div class="section-intro reveal" style="margin-top: 5.5rem;">
+        <div><p class="eyebrow">Low-latency paths &amp; precision</p><h2>Sub-60 µs reflexes.<br>2 ms window precision.</h2></div>
+        <p>Zero-hop direct datagrams, immediate reliable RPCs, O(1) send-side coalescing, and Windows <code>CREATE_WAITABLE_TIMER_HIGH_RESOLUTION</code> autonomous shard sleeps — all measured over real MsQuic TLS 1.3 loopback with 0 B allocated.</p>
+      </div>
+
+      <div class="bench-highlights reveal">
+        <p><strong>57.7 µs / 41.0 µs</strong><span>Real MsQuic 64 B direct reflex RTT (default / bare-metal, 0 B alloc)</span></p>
+        <p><strong>8.38M updates/s</strong><span><code>CoalesceOnSend</code>: 800 updates → 1 datagram (119.3 ns/update, 0 B alloc)</span></p>
+        <p><strong>2.38 ms vs 15.56 ms</strong><span>2 ms flush window over real QUIC vs Windows 15.6 ms timer (−84.7% overshoot)</span></p>
+      </div>
+
+      <figure class="chart reveal">
+        <figcaption>
+          <h3>Real MsQuic low-latency round-trip times (64 B, TLS 1.3 loopback)</h3>
+          <p>Microseconds p50 (median of 5 fresh-process default runs &amp; 3 bare-metal <code>affinitize: true</code> runs, observed min–max below) — lower is better</p>
+        </figcaption>
+        <ul class="bar-chart">
+          <li>
+            <p class="bar-title">Zero-hop direct reflex (<code>TransportMessageHandler</code> + <code>TrySendDatagramDirect</code>) <b>0 B alloc · 523 ns simulated</b></p>
+            <div class="bar lidgren"><span class="bar-series">Default</span><span class="bar-track"><i style="width:57.70%"></i></span><span class="bar-value">57.7 µs<em>53.0–68.2 µs</em></span></div>
+            <div class="bar quicly"><span class="bar-series">Bare-metal</span><span class="bar-track"><i style="width:41.00%"></i></span><span class="bar-value">41.0 µs<em>40.1–54.6 µs</em></span></div>
+          </li>
+          <li>
+            <p class="bar-title">Game-thread <code>Poll</code> + <code>SendOptions.Immediate</code> datagram <b>0 B alloc</b></p>
+            <div class="bar lidgren"><span class="bar-series">Default</span><span class="bar-track"><i style="width:68.20%"></i></span><span class="bar-value">68.2 µs<em>55.7–71.5 µs</em></span></div>
+            <div class="bar quicly"><span class="bar-series">Bare-metal</span><span class="bar-track"><i style="width:61.70%"></i></span><span class="bar-value">61.7 µs<em>47.6–73.0 µs</em></span></div>
+          </li>
+          <li>
+            <p class="bar-title">Immediate reliable ordered RPC (<code>SendRequestAsync</code> + <code>Respond</code>) <b>0 B alloc · 1.46 µs simulated</b></p>
+            <div class="bar lidgren"><span class="bar-series">Default</span><span class="bar-track"><i style="width:72.40%"></i></span><span class="bar-value">72.4 µs<em>55.2–75.0 µs</em></span></div>
+            <div class="bar quicly"><span class="bar-series">Bare-metal</span><span class="bar-track"><i style="width:54.80%"></i></span><span class="bar-value">54.8 µs<em>53.5–67.2 µs</em></span></div>
+          </li>
+          <li>
+            <p class="bar-title">Full <code>QuiclyServer</code> <code>AutonomousCoordinator</code> reliable RPC (zero poll loop) <b>Shard 0 + worker shard</b></p>
+            <div class="bar lidgren"><span class="bar-series">Default</span><span class="bar-track"><i style="width:93.40%"></i></span><span class="bar-value">93.4 µs<em>62.0–98.9 µs</em></span></div>
+            <div class="bar quicly"><span class="bar-series">Bare-metal</span><span class="bar-track"><i style="width:76.20%"></i></span><span class="bar-value">76.2 µs<em>73.0–82.9 µs</em></span></div>
+          </li>
+        </ul>
+        <p class="chart-scale"><span></span><span class="ticks"><i>0 µs</i><i>25 µs</i><i>50 µs</i><i>75 µs</i><i>100 µs</i></span><span></span></p>
+        <p class="chart-foot"><code>LowLatencyBench</code> (BenchmarkDotNet, .NET 11.0.1, 0 B alloc): <code>CoalesceOnSendWindowed</code> 119.3 ns/update (8.38M/s, 100× fewer wire messages), <code>AutoFlushDatagrams</code> 227.1 ns/msg (4.40M/s), <code>DirectReflexRoundTrip</code> 523.4 ns (1.91M RTT/s), <code>ImmediateRpcRoundTrip</code> 1,457 ns (686k RPC/s); controls <code>Unreliable64Packed</code> 239.0 ns and <code>Ordered64</code> 200.3 ns (4.99M/s).</p>
+      </figure>
+
+      <figure class="chart reveal">
+        <figcaption>
+          <h3>Windows 2.0 ms flush-window timer precision (default 15.6 ms system tick)</h3>
+          <p>Milliseconds p50 across 5 fresh-process runs × 50 samples (p99 shown beneath) — closer to 2.0 ms is better</p>
+        </figcaption>
+        <ul class="bar-chart">
+          <li>
+            <p class="bar-title">End-to-end 2 ms <code>HoldUntilFlushWindow</code> delivery vs standard Windows wait <b>6.5× closer · −84.7% overshoot</b></p>
+            <div class="bar lidgren"><span class="bar-series">MRE 2 ms</span><span class="bar-track"><i style="width:97.25%"></i></span><span class="bar-value">15.56 ms<em>p99 16.17 ms</em></span></div>
+            <div class="bar quicly"><span class="bar-series">QUICLY</span><span class="bar-track"><i style="width:14.88%"></i></span><span class="bar-value">2.38 ms<em>p99 2.58 ms</em></span></div>
+          </li>
+        </ul>
+        <p class="chart-scale"><span></span><span class="ticks"><i>0 ms</i><i>4 ms</i><i>8 ms</i><i>12 ms</i><i>16 ms</i></span><span></span></p>
+        <p class="chart-foot"><code>HybridShardSignal.WaitUntilMicros</code> pairs a &lt;500 µs spin with NativeAOT Windows <code>CREATE_WAITABLE_TIMER_HIGH_RESOLUTION</code> — hitting 2.38 ms p50 (including real loopback QUIC RTT) without mutating process-wide <code>timeBeginPeriod</code>.</p>
+      </figure>
+
       <div class="bench-caveats reveal">
         <h3>Methodology &amp; adaptive verification</h3>
         <ul>
-          <li><strong>10-block paired fresh-process runs.</strong> Measured with DotNetLab confirmatory builds (<code>affinity_mode: none</code> so last-L3 placement and multi-CCD scaling are exercised unmasked) on AMD Ryzen 9 5950X (16C/32T, 2× 32 MiB L3), Windows 11 25H2, .NET 11.0.1 &amp; .NET 10.0.16.</li>
-          <li><strong>Zero-allocation hot paths.</strong> All Core, clock, and MsQuic measurements allocate 0 B/op on steady-state paths; <code>SendShared</code> broadcasts dropped by 79 B/op.</li>
+          <li><strong>10-block paired fresh-process runs &amp; low-latency campaign.</strong> Measured with DotNetLab confirmatory builds (<code>affinity_mode: none</code> so last-L3 placement and multi-CCD scaling are exercised unmasked) and 5-run fresh-process loopback campaigns on AMD Ryzen 9 5950X (16C/32T, 2× 32 MiB L3), Windows 11 25H2, .NET 11.0.1 &amp; .NET 10.0.16.</li>
+          <li><strong>Zero-allocation hot paths.</strong> All Core, low-latency scheduling, direct reflex, clock, and MsQuic measurements allocate 0 B/op on steady-state paths; <code>SendShared</code> broadcasts dropped by 79 B/op.</li>
           <li><strong>Container &amp; contention resilience.</strong> Verified under restricted 4-CPU <code>ProcessAffinityMask</code> (graceful Core-0-avoiding fallback), tiny &lt;4-core hosts (MsQuic execution config returns no-op), dynamic 10 → 32 → 3 worker load ramps with zero affinity thrashing on short dips, and 8 co-tenant CPU burners on the last L3 domain triggering automatic straggler-skew relaxation.</li>
-          <li><strong>Verified on both TFMs.</strong> 10,058 tests passing (5,029 per framework on <code>net11.0</code> and <code>net10.0</code>, 0 failures, 6 environment-skipped) with NativeAOT-compatible <code>[LibraryImport]</code> interop.</li>
+          <li><strong>Verified on both TFMs.</strong> 10,128 tests passing (5,064 per framework on <code>net11.0</code> and <code>net10.0</code>, 0 failures, 6 environment-skipped) including deterministic fuzzers, multi-threaded stress tests, zero-allocation assertions, and real MsQuic end-to-end tests with NativeAOT-compatible <code>[LibraryImport]</code> interop.</li>
         </ul>
-        <p>Measured 28–29 December 2026 across Round 1 (<code>79fe250</code> → <code>deb25dd</code>) and Round 2 (<code>a7a1a0a</code> → <code>2826434</code>). Full tables, placement matrix and Tier 1 x64 disassembly notes live in <a href="https://github.com/tedd/Tedd.QUICLY/blob/main/docs/benchmarks/server.md">docs/benchmarks/server.md</a> and <a href="https://github.com/tedd/Tedd.QUICLY/blob/main/docs/benchmarks/msquic-transport.md">docs/benchmarks/msquic-transport.md</a>.</p>
+        <p>Measured 28–29 December 2026 across Round 1 (<code>79fe250</code> → <code>deb25dd</code>), Round 2 (<code>a7a1a0a</code> → <code>2826434</code>), and the low-latency scheduling &amp; direct reflex release. Full tables and reproduction notes live in <a href="https://github.com/tedd/Tedd.QUICLY/blob/main/docs/CAPABILITIES.md">docs/CAPABILITIES.md</a>, <a href="https://github.com/tedd/Tedd.QUICLY/blob/main/docs/benchmarks/session.md">docs/benchmarks/session.md</a>, <a href="https://github.com/tedd/Tedd.QUICLY/blob/main/docs/benchmarks/server.md">docs/benchmarks/server.md</a>, and <a href="https://github.com/tedd/Tedd.QUICLY/blob/main/docs/benchmarks/msquic-transport.md">docs/benchmarks/msquic-transport.md</a>.</p>
       </div>
     </section>
 
@@ -365,17 +443,17 @@
           <h2>Core systems are merged.<br>The end-to-end suite is next.</h2>
           <p>Core, transport, HTTP/3, the WebTransport carrier, testing, ACME, server, client, HTTP and replication modules are present. Real-MsQuic session end-to-end work, serving raw QUIC and HTTP/3 on one port, and browser support remain on the roadmap.</p>
           <div class="actions">
-            <a class="button primary" href="https://github.com/tedd/Tedd.QUICLY/blob/main/docs/STATUS.md">Read implementation status <span aria-hidden="true">↗</span></a>
-            <a class="button secondary" href="https://github.com/tedd/Tedd.QUICLY">Browse the repository</a>
+            <a class="button primary" href="https://github.com/tedd/Tedd.QUICLY/blob/main/docs/CAPABILITIES.md">Capabilities guide <span aria-hidden="true">↗</span></a>
+            <a class="button secondary" href="https://github.com/tedd/Tedd.QUICLY/blob/main/docs/STATUS.md">Implementation status</a>
           </div>
         </div>
         <div class="status-list" aria-label="Current implementation status">
-          <p><span>MERGED</span><strong>Core + channel engines</strong></p>
-          <p><span>MERGED</span><strong>MsQuic transport</strong></p>
-          <p><span>MERGED</span><strong>Client + L3-adaptive server</strong></p>
-          <p><span>MERGED</span><strong>HTTP, HTTP/3 + ACME</strong></p>
+          <p><span>MERGED</span><strong>Core + 6 delivery modes + low-latency scheduling</strong></p>
+          <p><span>MERGED</span><strong>MsQuic transport + direct reflex path</strong></p>
+          <p><span>MERGED</span><strong>Client + L3-adaptive autonomous server</strong></p>
+          <p><span>MERGED</span><strong>HTTP, HTTP/3 + ACME + Replication</strong></p>
           <p><span>MERGED</span><strong>WebTransport over HTTP/3</strong></p>
-          <p class="pending"><span>NEXT</span><strong>Real-session end-to-end suite</strong></p>
+          <p class="pending"><span>NEXT</span><strong>Expanded real-session end-to-end suite</strong></p>
           <p class="pending"><span>LATER</span><strong>One port for QUIC + HTTP/3, browser transport</strong></p>
         </div>
       </div>

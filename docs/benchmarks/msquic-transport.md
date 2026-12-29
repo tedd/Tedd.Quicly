@@ -263,3 +263,28 @@ Measured on AMD Ryzen 9 5950X (16C/32T, 2× 32 MiB L3, Windows 11 25H2, .NET 11.
 
 `ReservedRioEnabled` was also tested and rejected after triggering `0xC0000005` access violations inside `msquic.dll` 2.5.12.
 See [server.md](server.md) for the full 10-block confirmatory evidence IDs and rejected configuration experiments.
+
+## 7. Low-Latency Session & Direct Reflex Paths over Real MsQuic Loopback (2026-12-29)
+
+Measured on the same AMD Ryzen 9 5950X (16C/32T, Windows 11 Pro 25H2, .NET 11.0.1, `MsQuicTransportOptions.LowLatency()`
+and `PeerOptions.LowLatency()`, IPv4 loopback, pinned self-signed ECDSA certificate). Each row reports the **median across
+5 fresh-process runs** (default adaptive L3-ordered `MsQuicExecutionConfig`) and **3 fresh-process runs** (dedicated
+bare-metal `MsQuicExecutionConfig.CreateAdaptive(pollingIdleTimeoutUs: 500, affinitize: true)`), with observed min–max
+range across runs. Each run warms up 200–300 round trips and samples 2 000 round trips (1 000 for full autonomous server
+RPC).
+
+| Path (64 B payload, loopback TLS 1.3) | Default p50 (min–max) | Default p95 / p99 | Bare-metal p50 (min–max) | Bare-metal p95 / p99 | Alloc |
+|---|---:|---:|---:|---:|---:|
+| Zero-hop direct reflex (`TransportMessageHandler` + `TrySendDatagramDirect`) | **57.7 µs** (53.0–68.2 µs) | 87.7 / 99.9 µs | **41.0 µs** (40.1–54.6 µs) | 63.7 / 83.1 µs | **0 B/op** |
+| Game-thread `Poll` + `SendOptions.Immediate` datagram | **68.2 µs** (55.7–71.5 µs) | 93.7 / 147.6 µs | **61.7 µs** (47.6–73.0 µs) | 103.3 / 160.0 µs | **0 B/op** |
+| Immediate reliable ordered RPC (`SendRequestAsync` + `Respond`, `Immediate`) | **72.4 µs** (55.2–75.0 µs) | 100.1 / 148.2 µs | **54.8 µs** (53.5–67.2 µs) | 87.9 / 138.0 µs | **0 B/op** |
+| Full `QuiclyServer` (`AdaptiveAutonomous` + `AutonomousCoordinator`) reliable RPC | **93.4 µs** (62.0–98.9 µs) | 129.5 / 195.4 µs | **76.2 µs** (73.0–82.9 µs) | 115.0 / 182.9 µs | **0 B/op** |
+
+**Takeaways:**
+* Bypassing the receive ring and scheduler via `RegisterTransportHandler` + `TrySendDatagramDirect` cuts loopback RTT
+  by **~10.5 µs** in default mode (`68.2 → 57.7 µs`) and reaches **41.0 µs p50 (40.1 µs best run, p99 83.1 µs)** under
+  bare-metal affinity — right at the Windows loopback QUIC/TLS floor, with **0 B** managed allocation.
+* Immediate reliable ordered RPCs (`SendOptions.Immediate` on both request and response) run within **~4 µs** of
+  unreliable immediate datagrams (**72.4 µs** default, **54.8 µs** bare-metal, **0 B/op**).
+* Running the entire server with zero manual polling loop (`AdaptiveAutonomous` + `AutonomousCoordinator = true`) adds
+  only **~21 µs** over a busy-spinning raw peer loop (**93.4 µs** default, **76.2 µs** bare-metal).

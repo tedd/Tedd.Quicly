@@ -141,11 +141,16 @@ target selection for datagrams completes inline.
 
 * **Transport thread**: MsQuic serialises all callbacks of one connection (and its streams) onto one worker
   at a time (the worker identity may change; ownership is "the current callback", never a thread id).
-  Receive-side state is mutated there **without locks**.
-* **Game thread**: calls `Send*`, `Flush`, `Poll`, `Drain`. Send-side state (queues, per-key send tables,
+  Receive-side state is mutated there **without locks**. Unreliable channels may opt into an inline
+  `TransportMessageHandler` (`RegisterTransportHandler`) to process datagrams directly on the transport
+  thread with zero ring hand-off and optionally reply via the lock-free `TrySendDatagramDirect` pool
+  (32 × 1 536 B native slots, callable from any thread).
+* **Game thread**: calls `Send*`, `Flush`, `FlushDue`, `Poll`, `Drain`. Send-side state (queues, per-key send tables,
   request table, completion slots) is owned by the game thread. All time-driven work (retries, expiry,
-  pings, heartbeat, group flush) runs inside `Flush`/`Poll`; there are no timers. `NextDeadline` tells a host
-  how long it may sleep. `now` is read once per `Flush`/`Poll`.
+  pings, heartbeat, group flush, channel flush windows) runs inside `Flush`/`FlushDue`/`Poll`; there are no timers. `NextDeadline` tells a host
+  how long it may sleep (`QuiclyClient.WaitForWorkAsync` and `QuiclyServer` `AdaptiveAutonomous` /
+  `AutonomousCoordinator` use `HybridShardSignal.WaitUntilMicros`, backed on Windows by a NativeAOT
+  `CREATE_WAITABLE_TIMER_HIGH_RESOLUTION` waitable timer). `now` is read once per `Flush`/`Poll`.
 * **Hand-off**: per peer, pre-allocated single-producer/single-consumer rings in native memory (the transport
   side has one producer by construction): `ReceiveRing` (descriptors of complete messages, 64 bytes each) and
   `CompletionRing` (sized to two per send entry — one early `Sent` notice plus one final completion — so it can
@@ -333,15 +338,19 @@ public sealed class QuiclyPeer : IDisposable
     public SendResult SendBorrowed(in SendHeader h, ReadOnlyMemory<byte> payload, SendOptions o = default);
     public SendResult SendGather(in SendHeader h, ReadOnlySpan<BufferLease> segments, SendOptions o = default);
     public SendResult SendShared(in SendHeader h, SharedLeaseTable table, in SharedLease lease, int length, SendOptions o = default); // fan-out: retains on admission, releases exactly once
+    public SendStatus TrySendDatagramDirect(in SendHeader h, ReadOnlySpan<byte> payload, bool priority = true); // any-thread lock-free direct unreliable datagram bypass
     public ValueTask<SendResult> SendAsync(in SendHeader h, ReadOnlyMemory<byte> payload, SendOptions o, CancellationToken ct); // waits for admission when a reliable queue is full
-    public ValueTask<ReceiveLease> SendRequestAsync(in SendHeader h, ReadOnlyMemory<byte> payload, TimeSpan timeout, CancellationToken ct);
-    public SendResult Respond(in ReceiveHeader request, ReadOnlySpan<byte> payload);
+    public ValueTask<ReceiveLease> SendRequestAsync(in SendHeader h, ReadOnlyMemory<byte> payload, TimeSpan timeout, SendOptions o = default, CancellationToken ct = default);
+    public SendResult Respond(in ReceiveHeader request, ReadOnlySpan<byte> payload, SendOptions o = default);
+    public void RegisterTransportHandler(ushort channel, TransportMessageHandler handler); // zero-hop transport-thread receive for unreliable channels
+    public void UnregisterTransportHandler(ushort channel);
     public void RetireKey(ushort channel, ulong key);
 
     public ValueTask<BulkTransfer> BeginBulkSendAsync(BulkDescriptor d, IBulkSource source, CancellationToken ct);
     public void RequestBulk(in BulkRequest request);
 
-    public void Flush(uint tick = 0);                // transmit everything buffered; run time-driven work
+    public void Flush(uint tick = 0);                // transmit everything buffered (including HoldUntilFlushWindow channels); run time-driven work
+    public void FlushDue(uint tick = 0);             // transmit only channels whose flush window/deadline is due (respecting HoldUntilFlushWindow)
     public ValueTask FlushAsync(CancellationToken ct);
     public int Poll(int maxItems = int.MaxValue);    // dispatch receives + completions on the calling thread
     public int Drain(ushort channel, Span<ReceivedMessage> into);   // batch alternative to handlers
@@ -358,7 +367,7 @@ public sealed class QuiclyPeer : IDisposable
 }
 
 public readonly record struct SendHeader(ushort Channel, ulong Key = 0);
-public readonly struct SendOptions { public SendMode Mode; /* Buffered | Immediate */ public bool Track; public ulong Context; public long ExpiryMicros; /* time held back across scheduler passes, counted from the first pass after the send (PROTOCOL.md §4.5) — not from the Send call */ }
+public readonly struct SendOptions { public SendMode Mode; /* Buffered | Immediate | Windowed */ public bool Track; public ulong Context; public long ExpiryMicros; public long MaxDelayMicros; public bool ExpiryFromSend; public bool? DropWhenBlocked; }
 public readonly record struct SendResult(SendStatus Status, SendToken Token);
 public enum SendStatus { Admitted, QueueFull, TooLarge, OutOfBuffers, ChannelClosed, NotConnected, KeyTableFull, InvalidChannel, NotSupported }
 public enum DeliveryStatus { Pending, Delivered, Superseded, Failed, Canceled, Expired, Lost, Disconnected, Sent }
@@ -401,12 +410,18 @@ public sealed class QuiclyClient
 {
     public ValueTask<QuiclyPeer> ConnectAsync(EndPoint endpoint, ClientOptions options, CancellationToken ct);
     public QuiclyPeer? Peer { get; }                 // kept across a resumed reconnect: handlers, Index, Tag and statistics survive
-    public int Poll(int maxItems = int.MaxValue);     // polls the current peer and drives the reconnect attempts
+    public long NextPollDeadlineMicros { get; }
+    public long NextFlushDeadlineMicros { get; }
+    public long NextDeadlineMicros { get; }
+    public TimeSpan NextDeadline { get; }
+    public ValueTask WaitForWorkAsync(TimeSpan maxWait, CancellationToken ct = default); // sleeps until peer work or NextDeadline
+    public int Poll(int maxItems = int.MaxValue);     // polls the current peer, auto-calls FlushDue() when due, and drives reconnect attempts
     public void Flush(uint tick = 0);
     // ReconnectPolicy: attempts, back-off, browser-suspend awareness. A resume reconnects the same peer in place
     // (QuiclyPeer.Reconnect: Closed → Reconnecting → Handshaking → Connected, epoch + 1), chosen by asking that peer's
     // CanReconnect when the attempt starts — an attempt whose connector failed leaves the peer re-armable, so the next one
-    // resumes it in place again; only a refused resume falls back to a fresh session on a new peer.
+    // resumes it in place again; only a refused resume falls back to a fresh session on a new peer. Any caller-supplied
+    // PeerOptions.WorkSignal is preserved and chained with the client's internal wakeup signal.
 }
 ```
 

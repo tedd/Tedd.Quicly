@@ -1,8 +1,68 @@
 # Release notes
 
 What an application that upgrades has to know, newest release first. The protocol is described in
-[PROTOCOL.md](PROTOCOL.md), what is merged and measured in [STATUS.md](STATUS.md), and which counter explains a
-missing message in [TROUBLESHOOTING.md](TROUBLESHOOTING.md).
+[PROTOCOL.md](PROTOCOL.md), all library capabilities and tuning recipes in [CAPABILITIES.md](CAPABILITIES.md),
+what is merged and measured in [STATUS.md](STATUS.md), and which counter explains a missing message in
+[TROUBLESHOOTING.md](TROUBLESHOOTING.md).
+
+## 2026-12-29: Low-latency scheduling, send-side coalescing, direct reflex path & autonomous coordinator
+
+Full support for every latency/batching profile — from tick-batched containers and strict microsecond
+flush windows with O(1) send-side coalescing, to immediate RPCs and zero-hop sub-60 µs transport-thread
+reflexes. **No wire change:** all new `ChannelOptions` are sender-local and excluded from `CanonicalFlags`,
+so `ChannelTable.Hash` is unchanged and peers remain wire-compatible with earlier 0.2.x releases.
+
+### Added
+
+* **Bounded flush windows & strict window hold (`Core`):** `SendMode.Windowed`,
+  `ChannelOptions.FlushWindowMicros`, `SendOptions.MaxDelayMicros`, `ChannelOptions.HoldUntilFlushWindow`,
+  and `QuiclyPeer.FlushDue()`. Windowed sends arm `NextFlushDeadlineMicros` automatically; setting
+  `HoldUntilFlushWindow = true` keeps cached/coalescing channels isolated from unrelated `Immediate` sends
+  or early `FlushDue()` calls while explicit `Flush()`, channel-local `Immediate`, or `AutoFlushOnFull`
+  still transmit immediately.
+* **Send-side coalescing (`Core`):** `ChannelOptions.CoalesceOnSend` (opt-in on keyed `UnreliableSequenced`,
+  always on for `ReliableLatest`) replaces unsent queued entries for the same key in O(1) (`Superseded`
+  when tracked; immediate slot recycle when untracked, including fragmented entries). Collapses 800 rapid
+  updates across 8 keys into 1 packed datagram at **119.3 ns/update (8.38 M/s, 0 B alloc)**.
+* **Auto-flush on full (`Core`):** `ChannelOptions.AutoFlushOnFull` and `AutoFlushBytes` flush a channel
+  immediately when queued bytes fill a transmission unit (datagram payload, sealed group, or 4 KiB stream
+  chunk; **227.1 ns/msg, 0 B alloc**).
+* **Creation-anchored expiry & `DropWhenBlocked` overrides (`Core`):** `ChannelOptions.ExpiryFromSend` /
+  `SendOptions.ExpiryFromSend` anchor expiry at admission time instead of first scheduler pass;
+  `ChannelOptions.DropWhenBlocked` and `SendOptions.DropWhenBlocked` override `PeerOptions.DropWhenBlocked`
+  per channel or per datagram.
+* **Immediate RPCs & stream-credit wakeups (`Core`):** `SendRequestAsync(..., SendOptions, ct)` and
+  `Respond(..., SendOptions)` (including foreign-thread `Respond` via `ThreadSafeSend`) support
+  `SendOptions.Immediate` (**72.4 µs** real MsQuic p50 RTT, **54.8 µs** bare-metal, **0 B alloc**).
+  `NoteStreamCredit()` and stream-start completions now wake the host work signal immediately instead of
+  waiting for the next tick.
+* **Zero-hop direct transport reflex (`Core`):** opt-in `RegisterTransportHandler` / `UnregisterTransportHandler`
+  (`TransportMessageHandler`) processes unreliable datagrams inline on the transport thread with 0 B alloc,
+  paired with lock-free, any-thread `TrySendDatagramDirect` backed by a 32-slot × 1 536 B native
+  `DirectDatagramPool` (**57.7 µs** real MsQuic p50 RTT, **41.0 µs** bare-metal, **523.4 ns** simulated,
+  **0 B alloc**).
+* **Low-latency presets (`Core`, `Transport.MsQuic`):** `PeerOptions.LowLatency()` (`AckDelay = 0`,
+  `GroupMinInterval = 0`, `FlushInterval = 1 ms`), `MsQuicSettings.LowLatency(client)` and
+  `MsQuicTransportOptions.LowLatency()` (`MaxAckDelayMs = 1`, `PacingEnabled = false`,
+  `SendBufferingEnabled = false`).
+* **Event-driven client waiting (`Client`):** `QuiclyClient.WaitForWorkAsync`, split deadline properties
+  (`NextPollDeadlineMicros`, `NextFlushDeadlineMicros`, `NextDeadlineMicros`, `NextDeadline`), automatic
+  `peer.FlushDue()` inside `QuiclyClient.Poll()`, and chaining of any caller-provided `PeerOptions.WorkSignal`.
+* **Autonomous Shard 0 & high-resolution deadline waits (`Server`):** `ServerShardOptions.AutonomousCoordinator`
+  drives Shard 0 autonomously alongside worker shards (`AdaptiveAutonomous`, **93.4 µs** real MsQuic RPC
+  p50 RTT / **76.2 µs** bare-metal); `HybridShardSignal.WaitUntilMicros` uses a <500 µs spin plus a
+  NativeAOT Windows `CREATE_WAITABLE_TIMER_HIGH_RESOLUTION` waitable timer (**2.38 ms p50**, **2.58 ms p99**
+  real loopback precision on a 2.0 ms flush window vs **15.56 ms p50** with standard Windows waits).
+
+### Fixed
+
+* **`MsQuicTransportListener.Dispose()` shutdown deadlock (`Transport.MsQuic`):** disposing a standalone
+  listener (owning its own `MsQuicRegistration`) with zero active connections could deadlock because
+  releasing the last configuration called `RegistrationClose` before `ListenerClose` ran. `_listenerOpen`
+  now defers registration close until the listener handle has closed.
+* **`QuiclyClient` stale `WorkSignal` wakeup (`Client`):** `ConnectAsync` previously left a latched token
+  in the internal semaphore, causing the first `WaitForWorkAsync` to return immediately with no work.
+  `Poll()` now consumes the pending edge atomically and chains user `WorkSignal` instances cleanly.
 
 ## Unreleased: reliable channels nobody reads, and groups of a receiver that falls behind
 

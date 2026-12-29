@@ -21,9 +21,37 @@ a 1–6 byte application header, an opt-in WebTransport-over-HTTP/3 carrier so a
 protocol, and an HTTP/1.1 server that obtains its own certificates from any ACME CA (Let's Encrypt, ZeroSSL,
 Buypass, Google Trust Services, …).
 
-* [Architecture](docs/ARCHITECTURE.md) · [Wire protocol](docs/PROTOCOL.md) · [Decisions](docs/adr/) ·
-  [Benchmarks](docs/benchmarks/) · [Development guide](docs/DEVELOPMENT.md) ·
-  [Troubleshooting](docs/TROUBLESHOOTING.md) · [Release notes](docs/RELEASE-NOTES.md)
+* [Capabilities & tuning guide](docs/CAPABILITIES.md) · [Architecture](docs/ARCHITECTURE.md) ·
+  [Wire protocol](docs/PROTOCOL.md) · [Decisions](docs/adr/) · [Benchmarks](docs/benchmarks/) ·
+  [Development guide](docs/DEVELOPMENT.md) · [Troubleshooting](docs/TROUBLESHOOTING.md) ·
+  [Release notes](docs/RELEASE-NOTES.md)
+
+## Send scheduling & low-latency modes
+
+Every channel separates **delivery semantics** from **transmission timing**, with all scheduling
+knobs sender-local (excluded from the wire `TableHash` so endpoints tune independently):
+
+* **Tick-batched (`SendMode.Buffered`):** pack into containers and flush once per tick.
+* **Bounded flush window (`SendMode.Windowed`, `ChannelOptions.FlushWindowMicros`, `SendOptions.MaxDelayMicros`):**
+  cache and batch messages within a microsecond window, automatically arming `NextFlushDeadlineMicros` and
+  flushing via `QuiclyPeer.FlushDue()` (auto-driven by `QuiclyClient.Poll()` and `QuiclyServer`). Set
+  `HoldUntilFlushWindow = true` to prevent unrelated `Immediate` sends from flushing the cache early.
+* **Send-side coalescing (`ChannelOptions.CoalesceOnSend`):** overwrite unsent queued values per key in O(1)
+  (100 rapid updates per key collapse into 1 wire message — **119.3 ns/update**, **8.38 M updates/s**, 0 B alloc).
+* **Auto-flush on full (`ChannelOptions.AutoFlushOnFull` / `AutoFlushBytes`):** flush immediately once a
+  datagram container, group stream, or stream chunk fills (**227.1 ns/msg**, 0 B alloc).
+* **Immediate sends & RPCs (`SendOptions.Immediate`):** bypass batching delay on datagrams, group streams, and
+  `SendRequestAsync` / `Respond` (**72.4 µs** real MsQuic p50 RPC RTT; **54.8 µs** bare-metal; 0 B alloc).
+* **Zero-hop direct reflex (`RegisterTransportHandler` + `TrySendDatagramDirect`):** handle unreliable datagrams
+  inline on the MsQuic worker thread and reply from any thread via a lock-free 32-slot native pool — no ring
+  hand-off, no `Poll`, no `Flush` (**57.7 µs** real MsQuic p50 RTT; **41.0 µs** bare-metal; 0 B alloc).
+* **Presets, expiry & high-res autonomous hosting:** `PeerOptions.LowLatency()`, `MsQuicSettings.LowLatency()`,
+  `MsQuicTransportOptions.LowLatency()`, `ExpiryFromSend` creation-anchored expiry, per-channel/per-send
+  `DropWhenBlocked` overrides, `QuiclyClient.WaitForWorkAsync()`, and `ServerShardOptions.AutonomousCoordinator`
+  with NativeAOT Windows `CREATE_WAITABLE_TIMER_HIGH_RESOLUTION` waits (**2.38 ms p50** end-to-end on a 2.0 ms
+  flush window vs **15.56 ms** on standard Windows timers).
+
+See [docs/CAPABILITIES.md](docs/CAPABILITIES.md) for the complete capability matrix and tuning recipes.
 
 ## Carriers
 
@@ -108,7 +136,21 @@ Measured with 10-block paired fresh-process DotNetLab confirmatory runs (`affini
 | `server.msquic-16` / `64` (16 & 64 peers, real MsQuic) | 485.6 µs / 1 990 µs | **423 µs / 1 656 µs** | **1.15× / 1.20×** | −13.4 % | 0 B |
 | Clock read (`MonotonicClock` → `Coarse` / `Cached`) | 30.41 ns | **3.50 ns / 0.58 ns** | **8.7× / 52×** | — | 0 B |
 
-On dedicated single-tenant bare-metal servers, opting into `MsQuicExecutionConfig.CreateAdaptive(pollingIdleTimeoutUs: 500, affinitize: true)` further cuts real MsQuic loopback RTT to **50.5–58.8 µs (2.45×–2.85×)** and raises 64 KiB stream throughput from 153 to **272–282 MiB/s (+78–85 %)** (default ideal-processor mode reaches **186.5–191.6 MiB/s** with zero co-tenant starvation).
+On dedicated single-tenant bare-metal servers, opting into `MsQuicExecutionConfig.CreateAdaptive(pollingIdleTimeoutUs: 500, affinitize: true)` further cuts real MsQuic loopback RTT to **50.5–58.8 µs (2.45×–2.85×)** (and **41.0 µs** on the zero-hop direct reflex path) and raises 64 KiB stream throughput from 153 to **272–282 MiB/s (+78–85 %)** (default ideal-processor mode reaches **186.5–191.6 MiB/s** with zero co-tenant starvation).
+
+**Low-latency & scheduling paths** (AMD Ryzen 9 5950X, Windows 11 Pro, .NET 11.0.1, `LowLatencyBench` + 5 fresh-process loopback runs / 3 bare-metal runs):
+
+| Path | Default / Simulated | Bare-metal (`affinitize: true`) | Alloc | Notes |
+|---|---:|---:|---:|---|
+| Real MsQuic zero-hop direct reflex RTT (64 B) | **57.7 µs p50** (53.0–68.2 µs) | **41.0 µs p50** (40.1–54.6 µs) | **0 B** | `TransportMessageHandler` + `TrySendDatagramDirect` |
+| Real MsQuic `Poll` + `SendOptions.Immediate` RTT (64 B) | **68.2 µs p50** (55.7–71.5 µs) | **61.7 µs p50** (47.6–73.0 µs) | **0 B** | Standard game-thread handler path |
+| Real MsQuic immediate ordered RPC RTT (64 B) | **72.4 µs p50** (55.2–75.0 µs) | **54.8 µs p50** (53.5–67.2 µs) | **0 B** | `SendRequestAsync` + `Respond` (`Immediate`) |
+| Real MsQuic `QuiclyServer` `AutonomousCoordinator` RPC RTT | **93.4 µs p50** (62.0–98.9 µs) | **76.2 µs p50** (73.0–82.9 µs) | **0 B** | Zero manual poll loop on Shard 0 + worker shard |
+| 2 ms `HoldUntilFlushWindow` loopback precision (`AutonomousCoordinator`) | **2.38 ms p50** (p99 **2.58 ms**) | — | **0 B** | vs **15.56 ms p50** (p99 16.17 ms) standard Windows timer (**−84.7 % overshoot**) |
+| `LowLatencyBench.CoalesceOnSendWindowed` (8 keys × 100 updates) | **119.3 ns / update** (**8.38 M/s**) | — | **0 B** | 800 updates → **1 packed datagram** (**100× reduction**) |
+| `LowLatencyBench.DirectReflexRoundTrip` (simulated 64 B RTT) | **523.4 ns** (**1.91 M RTT/s**) | — | **0 B** | Zero `Poll` / zero `Flush` |
+| `LowLatencyBench.ImmediateRpcRoundTrip` (simulated 64 B RPC) | **1,457.1 ns** (**686 k RPC/s**) | — | **0 B** | vs 2,084 ns single buffered request |
+| `LowLatencyBench.AutoFlushDatagrams` (`AutoFlushBytes = 640`) | **227.1 ns / msg** (**4.40 M/s**) | — | **0 B** | Matches `Unreliable64Packed` (`239.0 ns`, `Ordered64` `200.3 ns`) |
 
 **L3 placement contrast (16 shards, 256 peers, `PlacementBench`):**
 

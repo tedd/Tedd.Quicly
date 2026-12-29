@@ -232,6 +232,10 @@ public sealed partial class QuiclyServer : IAsyncDisposable
                             ? _adaptive.SignalAutonomousShard
                             : null);
                 }
+                else if (_shardOptions.Mode == ShardExecutionMode.AdaptiveAutonomous && _shardOptions.AutonomousCoordinator)
+                {
+                    _onShardWork = _adaptive.SignalAutonomousShard;
+                }
             }
         }
         catch

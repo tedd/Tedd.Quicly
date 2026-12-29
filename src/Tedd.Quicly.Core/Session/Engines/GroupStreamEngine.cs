@@ -108,6 +108,7 @@ internal sealed unsafe class GroupStreamEngine : ChannelEngine
     private long _maxReceiveMessage;
     private int _maxSegments;
     private long _groupIntervalMicros;
+    private bool[] _needsFlushAfterStart = [];
 
     /// <summary>Where a group is in its lifecycle (game thread).</summary>
     internal enum GroupPhase : byte
@@ -213,7 +214,76 @@ internal sealed unsafe class GroupStreamEngine : ChannelEngine
         _maxReceiveMessage = Math.Min(core.ReceiveBudgetBytes, core.Allocator.MaxBlockSize);
         _maxSegments = Math.Min(MaxSegmentsPerSend, core.Segments.Capacity);
         _groupIntervalMicros = core.GroupMinIntervalMicros;
+        _needsFlushAfterStart = new bool[count];
         AcceptsWholeMessages = true;
+    }
+
+    /// <inheritdoc/>
+    public override bool HasPassWork
+    {
+        get
+        {
+            if (!_notices.IsEmpty)
+            {
+                return true;
+            }
+
+            int credit = _core.StreamCreditGeneration;
+            for (int local = 0; local < _channels.Length; local++)
+            {
+                if (_needsFlushAfterStart[local] && _send[local].ListHead >= 0)
+                {
+                    return true;
+                }
+
+                for (int group = _send[local].ListHead; group >= 0; group = _groups[group].Next)
+                {
+                    ref GroupState state = ref _groups[group];
+                    if (state.Phase == GroupPhase.Waiting && state.CreditGeneration != CreditUnrefused && state.CreditGeneration != credit)
+                    {
+                        return true;
+                    }
+                }
+            }
+
+            return false;
+        }
+    }
+
+    /// <inheritdoc/>
+    public override void LowerPassDeadline(long nowMicros, ref long nextDeadline)
+    {
+        if (HasPassWork && nowMicros < nextDeadline)
+        {
+            nextDeadline = nowMicros;
+        }
+    }
+
+    /// <inheritdoc/>
+    public override bool ShouldAutoFlush(int channelIndex)
+    {
+        int local = _localOf[channelIndex];
+        ChannelDefinition channel = _channels[local];
+        if (!channel.AutoFlushOnFull)
+        {
+            return false;
+        }
+
+        ref GroupSendState send = ref _send[local];
+        if (channel.AutoFlushBytes > 0)
+        {
+            return send.QueueBytes >= channel.AutoFlushBytes;
+        }
+
+        // Default: auto-flush once at least one group has been sealed (or the filling group reached GroupMaxBytes).
+        int head = send.ListHead;
+        if (head >= 0 && _groups[head].Phase == GroupPhase.Waiting)
+        {
+            return true;
+        }
+
+        int filling = send.FillingGroup;
+        return filling >= 0 && _groups[filling].Bytes >= channel.GroupMaxBytes;
     }
 
     /// <summary>Groups the channel holds: filling, waiting for credit, or with a stream (game thread; tests).</summary>
@@ -317,9 +387,16 @@ internal sealed unsafe class GroupStreamEngine : ChannelEngine
         long expiry = request.Options.ExpiryMicros > 0 ? request.Options.ExpiryMicros : _expiryMicros[local];
         if (expiry > 0)
         {
-            // Counted from the first scheduler pass after this admission, which resolves it (PeerCore.StampExpiry): no
-            // clock is read here (ADR 0008 invariant 9), and a stale pass stamp can never pre-age the message.
-            _core.StampExpiry(slot, expiry);
+            if (channel.ExpiryFromSend || request.Options.ExpiryFromSend)
+            {
+                _core.StampExpiryAbsolute(slot, _core.Clock.NowMicros + expiry);
+            }
+            else
+            {
+                // Counted from the first scheduler pass after this admission, which resolves it (PeerCore.StampExpiry): no
+                // clock is read here (ADR 0008 invariant 9), and a stale pass stamp can never pre-age the message.
+                _core.StampExpiry(slot, expiry);
+            }
         }
 
         ref SendEntry entry = ref entries[slot];
@@ -384,6 +461,7 @@ internal sealed unsafe class GroupStreamEngine : ChannelEngine
         }
 
         int local = _localOf[channelIndex];
+        _needsFlushAfterStart[local] = false;
         ref GroupSendState send = ref _send[local];
         if (send.ListHead < 0)
         {
@@ -827,6 +905,7 @@ internal sealed unsafe class GroupStreamEngine : ChannelEngine
             send.GroupCount = 0;
             send.StreamedGroups = 0;
             send.NextGroupAllowedMicros = 0;
+            _needsFlushAfterStart[local] = false;
             _openGroups[local] = 0;
         }
 
@@ -1321,6 +1400,10 @@ internal sealed unsafe class GroupStreamEngine : ChannelEngine
                     {
                         state.Phase = GroupPhase.Open;
                         state.StartCarrier = -1;
+                        if (state.Count > 0)
+                        {
+                            _needsFlushAfterStart[state.Local] = true;
+                        }
                     }
 
                     break;
@@ -1470,7 +1553,32 @@ internal sealed unsafe class GroupStreamEngine : ChannelEngine
 
                 // Before the ring slot and the lease: a channel that is out of credit takes neither. A limited channel stages a
                 // compressed message in a block that holds its decoded size, so that its decode never waits for a buffer.
-                int limitedLength = _core.LimitedStagingLength(length, message.Header.RawLength);
+                int rawLength = message.Header.RawLength;
+        if (rawLength == 0 && _core.TryGetTransportHandler(message.ChannelIndex, out TransportMessageHandler? direct))
+        {
+            ReceiveHeader directHeader = new()
+            {
+                Channel = message.Channel,
+                Key = message.Header.Key,
+                Sequence = 0,
+                Length = length,
+                RawLength = 0,
+                ReceivedMicros = message.NowMicros,
+                SenderTick = 0,
+                Epoch = _core.Epoch,
+                PeerIndex = _core.Peer.Index,
+                Flags = ReceiveFlags.None,
+            };
+            if (direct!(_core.Peer, in directHeader, message.Chunk))
+            {
+                ref ChannelRecvCounters directCounters = ref _core.RecvCounters(message.ChannelIndex);
+                directCounters.Received++;
+                directCounters.Bytes += length;
+                return StreamConsume.Continue;
+            }
+        }
+
+        int limitedLength = _core.LimitedStagingLength(length, rawLength);
                 CreditTake take = _core.Credit.TryTake(message.ChannelIndex, length, limitedLength);
                 if (take == CreditTake.Blocked)
                 {
@@ -1571,7 +1679,32 @@ internal sealed unsafe class GroupStreamEngine : ChannelEngine
             return StreamConsume.ResetStream(QuiclyErrorCode.ProtocolViolation);
         }
 
-        int limitedLength = _core.LimitedStagingLength(length, message.Header.RawLength);
+        int rawLength = message.Header.RawLength;
+        if (rawLength == 0 && _core.TryGetTransportHandler(message.ChannelIndex, out TransportMessageHandler? direct))
+        {
+            ReceiveHeader directHeader = new()
+            {
+                Channel = message.Channel,
+                Key = message.Header.Key,
+                Sequence = 0,
+                Length = length,
+                RawLength = 0,
+                ReceivedMicros = message.NowMicros,
+                SenderTick = 0,
+                Epoch = _core.Epoch,
+                PeerIndex = _core.Peer.Index,
+                Flags = ReceiveFlags.None,
+            };
+            if (direct!(_core.Peer, in directHeader, message.Chunk))
+            {
+                ref ChannelRecvCounters directCounters = ref _core.RecvCounters(message.ChannelIndex);
+                directCounters.Received++;
+                directCounters.Bytes += length;
+                return StreamConsume.Continue;
+            }
+        }
+
+        int limitedLength = _core.LimitedStagingLength(length, rawLength);
         CreditTake take = _core.Credit.TryTake(message.ChannelIndex, length, limitedLength);
         if (take == CreditTake.Blocked)
         {
@@ -1602,7 +1735,6 @@ internal sealed unsafe class GroupStreamEngine : ChannelEngine
         _core.Credit.NoteTaken(message.ChannelIndex, lease.Length, take == CreditTake.Limited);
         ReceiveEntry entry = default;
         entry.Channel = message.Channel;
-        int rawLength = message.Header.RawLength;
         entry.Flags = rawLength > 0 ? ReceiveFlags.Compressed : ReceiveFlags.None;
         entry.Key = message.Header.Key;
         entry.Lease = lease;
@@ -1714,7 +1846,10 @@ internal sealed unsafe class GroupStreamEngine : ChannelEngine
         {
             // Sized for every live stream's notices between two drains; cannot happen.
             _core.Counters.CallbackFaults++;
+            return;
         }
+
+        _core.NoteTransportWork();
     }
 
     private void ReleaseReceive(ref GroupRecv recv)

@@ -11,14 +11,22 @@ namespace Tedd.Quicly.Client;
 internal sealed class WorkSignal : IPeerWorkSignal, IDisposable
 {
     private readonly SemaphoreSlim _semaphore = new(0);
+    private IPeerWorkSignal? _chained;
     private int _pending;
 
     /// <summary>Whether the last <see cref="WaitAsync"/> ended because of a <see cref="Set"/> rather than its timeout (tests).</summary>
     internal bool LastWaitSignaled { get; private set; }
 
+    /// <summary>Installs an optional user-supplied <see cref="IPeerWorkSignal"/> to forward every work edge to.</summary>
+    public void SetChained(IPeerWorkSignal? chained) => Volatile.Write(ref _chained, chained);
+
     /// <summary>The peer published work (any thread): never blocks, never allocates, never re-enters the peer.</summary>
     /// <param name="peer">The peer with work waiting (the client drives exactly one).</param>
-    public void OnWork(QuiclyPeer peer) => Set();
+    public void OnWork(QuiclyPeer peer)
+    {
+        Set();
+        Volatile.Read(ref _chained)?.OnWork(peer);
+    }
 
     /// <summary>Releases a waiter (or the next one) unless a release is already outstanding; never blocks.</summary>
     public void Set()
@@ -35,6 +43,24 @@ internal sealed class WorkSignal : IPeerWorkSignal, IDisposable
         catch (ObjectDisposedException)
         {
             // A late callback after the client was disposed.
+        }
+    }
+
+    /// <summary>
+    /// Clears any latched signal token before a <see cref="QuiclyClient.Poll"/> pass so work consumed by that Poll
+    /// does not cause the next <see cref="WaitAsync"/> to wake spuriously. Full fence orders the clear before Poll reads.
+    /// </summary>
+    public void ConsumePending()
+    {
+        if (Interlocked.Exchange(ref _pending, 0) != 0)
+        {
+            try
+            {
+                _semaphore.Wait(0);
+            }
+            catch (ObjectDisposedException)
+            {
+            }
         }
     }
 

@@ -92,6 +92,10 @@ public unsafe struct SendEntry
     internal const byte InternalHasLease = 1;
     /// <summary>Internal flag stored in <see cref="InternalFlags"/>: <c>PeerCore._sharedTables</c> holds a live shared reference.</summary>
     internal const byte InternalHasShared = 2;
+    /// <summary>Internal flag stored in <see cref="InternalFlags"/>: this send overrides the channel/peer DropWhenBlocked setting.</summary>
+    internal const byte InternalDropWhenBlockedSet = 4;
+    /// <summary>Internal flag stored in <see cref="InternalFlags"/>: the overridden DropWhenBlocked value when <see cref="InternalDropWhenBlockedSet"/> is set.</summary>
+    internal const byte InternalDropWhenBlockedValue = 8;
     /// <summary>Byte offset of <see cref="Header"/>; <see cref="Payload"/> follows immediately.</summary>
     public const int HeaderOffset = 16;
     /// <summary>Byte offset of <see cref="Payload"/>.</summary>

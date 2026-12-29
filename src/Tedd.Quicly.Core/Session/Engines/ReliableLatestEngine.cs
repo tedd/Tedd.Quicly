@@ -252,6 +252,64 @@ internal sealed unsafe partial class ReliableLatestEngine : ChannelEngine
     }
 
     /// <inheritdoc/>
+    public override bool ShouldAutoFlush(int channelIndex)
+    {
+        int local = _localOf[channelIndex];
+        ChannelDefinition channel = _channels[local];
+        if (!channel.AutoFlushOnFull)
+        {
+            return false;
+        }
+
+        int threshold = channel.AutoFlushBytes > 0
+            ? channel.AutoFlushBytes
+            : (_core.MaxDatagramPayload > 0 ? _core.MaxDatagramPayload : 1200);
+        return _send[local].PendingBytes >= threshold;
+    }
+
+    /// <inheritdoc/>
+    public override bool HasPassWork
+    {
+        get
+        {
+            if (HasUnsentControl)
+            {
+                return true;
+            }
+
+            int credit = _core.StreamCreditGeneration;
+            for (int local = 0; local < _channels.Length; local++)
+            {
+                if (_streamBlocked[local] && _send[local].CreditGeneration != credit)
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+    }
+
+    /// <inheritdoc/>
+    public override void LowerPassDeadline(long nowMicros, ref long nextDeadline)
+    {
+        LowerControlDeadline(nowMicros, ref nextDeadline);
+        int credit = _core.StreamCreditGeneration;
+        for (int local = 0; local < _channels.Length; local++)
+        {
+            if (_streamBlocked[local] && _send[local].CreditGeneration != credit)
+            {
+                if (nowMicros < nextDeadline)
+                {
+                    nextDeadline = nowMicros;
+                }
+
+                return;
+            }
+        }
+    }
+
+    /// <inheritdoc/>
     public override void AddStatistics(int channelIndex, ref ChannelStatistics statistics)
     {
         ref LatestSendState send = ref _send[_localOf[channelIndex]];

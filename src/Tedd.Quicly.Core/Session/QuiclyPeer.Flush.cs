@@ -36,8 +36,26 @@ public sealed unsafe partial class QuiclyPeer
         FlushAt(_clock.NowMicros, tick);
     }
 
+    /// <summary>
+    /// Transmits every channel whose work is due now — flushing all channels except those configured with
+    /// <see cref="Channels.ChannelOptions.HoldUntilFlushWindow"/> whose bounded flush window has not yet elapsed — and runs
+    /// time-driven work. Use this for deadline-driven / event-driven flush loops; call <see cref="Flush"/> to force an
+    /// immediate barrier flush of all buffered channels regardless of hold windows. Game thread; allocation-free.
+    /// </summary>
+    /// <param name="tick">The host's simulation tick, carried in packed containers (PROTOCOL.md §2.2); 0 = none.</param>
+    /// <exception cref="ObjectDisposedException">The peer is disposed.</exception>
+    public void FlushDue(uint tick = 0)
+    {
+        ThrowIfDisposed();
+        FlushDueAt(_clock.NowMicros, tick);
+    }
+
     // Why: [ALG-01] Allow QuiclyServer.FlushShard/FlushAll to reuse its per-pass timestamp without extra QPC calls.
-    internal void FlushAt(long now, uint tick = 0)
+    internal void FlushAt(long now, uint tick = 0) => FlushCore(now, tick, respectHoldWindows: false);
+
+    internal void FlushDueAt(long now, uint tick = 0) => FlushCore(now, tick, respectHoldWindows: _hasChannelWindows);
+
+    private void FlushCore(long now, uint tick, bool respectHoldWindows)
     {
         if (_closedRaised || _inFlush)
         {
@@ -55,7 +73,7 @@ public sealed unsafe partial class QuiclyPeer
             DrainCompletions();
             if (_front is not null && (_hasHeldForeign || !_front.IsEmpty))
             {
-                DrainForeignSends();
+                DrainForeignSends(out _);
             }
 
             if (_sendWaiters.Count != 0)
@@ -76,7 +94,7 @@ public sealed unsafe partial class QuiclyPeer
 
                 // Everything admitted or routed up to here is this pass's to serve (no continuation runs before it ends).
                 NoteFlushGatePass();
-                FlushEngines(ref flush);
+                FlushEngines(ref flush, respectHoldWindows: respectHoldWindows && _hasChannelWindows);
                 engineDeadline = flush.NextDeadline;
                 CloseFlushGate();
             }
@@ -253,7 +271,9 @@ public sealed unsafe partial class QuiclyPeer
     /// inside a pass; a pass requested while one runs (an Immediate send from such a continuation) does nothing.
     /// </summary>
     /// <param name="flush">The pass.</param>
-    private void FlushEngines(ref FlushContext flush)
+    /// <param name="respectHoldWindows">When true, skips channels whose <see cref="Channels.ChannelOptions.HoldUntilFlushWindow"/> deadline is still in the future.</param>
+    /// <param name="triggerChannelIndex">Dense index of the channel that triggered an immediate/auto-full flush (never held), or -1.</param>
+    private void FlushEngines(ref FlushContext flush, bool respectHoldWindows = false, int triggerChannelIndex = -1)
     {
         if (_inScheduler)
         {
@@ -281,7 +301,19 @@ public sealed unsafe partial class QuiclyPeer
                     if ((dirty & (dirty - 1)) == 0)
                     {
                         int ch = BitOperations.TrailingZeroCount(dirty);
-                        _core.GetEngine(ch).FlushChannel(ch, ref flush);
+                        if (respectHoldWindows && ShouldHoldChannel(ch, now, triggerChannelIndex))
+                        {
+                            long due = _channelFlushDeadlines[ch];
+                            if (due < flush.NextDeadline)
+                            {
+                                flush.NextDeadline = due;
+                            }
+                        }
+                        else
+                        {
+                            _core.GetEngine(ch).FlushChannel(ch, ref flush);
+                            _channelFlushDeadlines[ch] = long.MaxValue;
+                        }
                     }
                     else
                     {
@@ -291,7 +323,19 @@ public sealed unsafe partial class QuiclyPeer
                             int channelIndex = order[i];
                             if ((dirty & (1UL << channelIndex)) != 0)
                             {
-                                _core.GetEngine(channelIndex).FlushChannel(channelIndex, ref flush);
+                                if (respectHoldWindows && ShouldHoldChannel(channelIndex, now, triggerChannelIndex))
+                                {
+                                    long due = _channelFlushDeadlines[channelIndex];
+                                    if (due < flush.NextDeadline)
+                                    {
+                                        flush.NextDeadline = due;
+                                    }
+                                }
+                                else
+                                {
+                                    _core.GetEngine(channelIndex).FlushChannel(channelIndex, ref flush);
+                                    _channelFlushDeadlines[channelIndex] = long.MaxValue;
+                                }
                             }
                         }
                     }
@@ -303,8 +347,47 @@ public sealed unsafe partial class QuiclyPeer
                 for (int i = 0; i < order.Length; i++)
                 {
                     int channelIndex = order[i];
-                    _core.GetEngine(channelIndex).FlushChannel(channelIndex, ref flush);
+                    if (respectHoldWindows && ShouldHoldChannel(channelIndex, now, triggerChannelIndex))
+                    {
+                        long due = _channelFlushDeadlines[channelIndex];
+                        if (due < flush.NextDeadline)
+                        {
+                            flush.NextDeadline = due;
+                        }
+                    }
+                    else
+                    {
+                        _core.GetEngine(channelIndex).FlushChannel(channelIndex, ref flush);
+                        _channelFlushDeadlines[channelIndex] = long.MaxValue;
+                    }
                 }
+            }
+
+            if (_hasChannelWindows)
+            {
+                bool anyWindows = false;
+                long[] deadlines = _channelFlushDeadlines;
+                for (int i = 0; i < deadlines.Length; i++)
+                {
+                    long d = deadlines[i];
+                    if (d != long.MaxValue)
+                    {
+                        if (!respectHoldWindows || d <= now || i == triggerChannelIndex)
+                        {
+                            deadlines[i] = long.MaxValue;
+                        }
+                        else
+                        {
+                            anyWindows = true;
+                            if (d < flush.NextDeadline)
+                            {
+                                flush.NextDeadline = d;
+                            }
+                        }
+                    }
+                }
+
+                _hasChannelWindows = anyWindows;
             }
 
             ReadOnlySpan<ChannelEngine> engines = _core.ActiveEngines;
@@ -338,12 +421,24 @@ public sealed unsafe partial class QuiclyPeer
         DrainLocalCompletions();
     }
 
+    private bool ShouldHoldChannel(int channelIndex, long now, int triggerChannelIndex)
+    {
+        if (channelIndex == triggerChannelIndex)
+        {
+            return false;
+        }
+
+        long due = _channelFlushDeadlines[channelIndex];
+        return due != long.MaxValue && now < due && _core.GetChannel(channelIndex).HoldUntilFlushWindow;
+    }
+
     /// <summary>
-    /// One scheduler pass at the end of an <see cref="SendMode.Immediate"/> send (PROTOCOL.md §4.5: eligible now, together
-    /// with whatever is already buffered for the peer). The engines' <c>Tick</c> does not run (time-driven work belongs to
-    /// Flush and Poll); containers carry the tick last passed to <see cref="Flush"/>.
+    /// One scheduler pass at the end of an <see cref="SendMode.Immediate"/> send or <see cref="Channels.ChannelOptions.AutoFlushOnFull"/>
+    /// trigger (PROTOCOL.md §4.5: eligible now, together with whatever is already buffered for the peer except channels
+    /// holding their own bounded flush window). The engines' <c>Tick</c> does not run (time-driven work belongs to Flush and
+    /// Poll); containers carry the tick last passed to <see cref="Flush"/>.
     /// </summary>
-    private void FlushImmediate()
+    private void FlushImmediate(int triggerChannelIndex = -1)
     {
         // Only reached from an admitted send, so the peer is Connected; a pass already running makes FlushEngines a no-op.
         EnterCall();
@@ -352,7 +447,7 @@ public sealed unsafe partial class QuiclyPeer
             long now = _clock.NowMicros;
             _core.NotePass(now);
             FlushContext flush = NewFlushContext(now, _lastTick);
-            FlushEngines(ref flush);
+            FlushEngines(ref flush, respectHoldWindows: _hasChannelWindows, triggerChannelIndex: triggerChannelIndex);
             if (flush.NextDeadline < _engineDeadline)
             {
                 _engineDeadline = flush.NextDeadline;
@@ -371,15 +466,14 @@ public sealed unsafe partial class QuiclyPeer
     }
 
     /// <summary>
-    /// PROTOCOL.md §4.5, <see cref="PeerOptions.DropWhenBlocked"/>: unreliable datagrams go out with
-    /// <see cref="TransportSendFlags.CancelOnBlocked"/> (a datagram the transport cannot send at once is dropped instead of
-    /// queueing behind congestion; its messages complete <c>Expired</c> and are counted as transport-cancelled) only when the
-    /// option is on and the transport reports that it honours the flag: <see cref="TransportCapabilities.CancelOnBlocked"/>,
-    /// recorded in <see cref="PeerCore"/> at <c>OnConnected</c> and whenever the datagram capability changes. Otherwise
-    /// blocked datagrams are queued by the transport.
+    /// PROTOCOL.md §4.5, <see cref="PeerOptions.DropWhenBlocked"/>: whether the transport honours
+    /// <see cref="TransportSendFlags.CancelOnBlocked"/> (<see cref="TransportCapabilities.CancelOnBlocked"/>). Per-channel
+    /// and per-send <c>DropWhenBlocked</c> overrides are resolved by <see cref="DatagramEngine"/> and carried in
+    /// <see cref="DatagramHints.Unreliable"/>; the packer applies the transport flag when both that hint and this capability
+    /// are set.
     /// </summary>
-    /// <returns>Whether unreliable datagrams may carry <see cref="TransportSendFlags.CancelOnBlocked"/>.</returns>
-    private bool TransportHonoursCancelOnBlocked() => _dropWhenBlocked && _core.CancelOnBlockedHonoured;
+    /// <returns>Whether the transport honours <see cref="TransportSendFlags.CancelOnBlocked"/>.</returns>
+    private bool TransportHonoursCancelOnBlocked() => _core.CancelOnBlockedHonoured;
 
     private void UpdateNextDeadline(long timerDeadline)
     {

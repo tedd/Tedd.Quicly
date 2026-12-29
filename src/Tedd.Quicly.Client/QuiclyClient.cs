@@ -120,6 +120,126 @@ public sealed class QuiclyClient : IDisposable
     /// <summary>The attempt number of the reconnect in progress (0 when not reconnecting).</summary>
     public int ReconnectAttempt => _attemptNumber;
 
+    /// <summary>
+    /// Clock micros (<see cref="PeerOptions.Clock"/>) of the next deadline <see cref="Poll"/> serves (peer timers or
+    /// next scheduled reconnect attempt), or <see cref="long.MaxValue"/> when nothing is scheduled.
+    /// </summary>
+    public long NextPollDeadlineMicros
+    {
+        get
+        {
+            if (_state is PeerState.Connected or PeerState.Closing)
+            {
+                return _peer?.NextPollDeadlineMicros ?? long.MaxValue;
+            }
+
+            if (_state == PeerState.Reconnecting)
+            {
+                QuiclyPeer? attempt = _attemptInPlace ? _peer : _attempt;
+                return attempt is not null ? attempt.NextPollDeadlineMicros : _nextAttemptMicros;
+            }
+
+            return long.MaxValue;
+        }
+    }
+
+    /// <summary>
+    /// Clock micros of the next deadline a flush serves (channel flush windows, ReliableLatest acks/retries, Bulk
+    /// control, stream-start wakeups, and <see cref="PeerOptions.AutoFlushInterval"/>), or <see cref="long.MaxValue"/>.
+    /// </summary>
+    public long NextFlushDeadlineMicros
+    {
+        get
+        {
+            if (_state is PeerState.Connected or PeerState.Closing)
+            {
+                long peerFlush = _peer?.NextFlushDeadlineMicros ?? long.MaxValue;
+                return _autoFlushMicros > 0 ? Math.Min(peerFlush, _nextAutoFlush) : peerFlush;
+            }
+
+            if (_state == PeerState.Reconnecting)
+            {
+                QuiclyPeer? attempt = _attemptInPlace ? _peer : _attempt;
+                return attempt?.NextFlushDeadlineMicros ?? long.MaxValue;
+            }
+
+            return long.MaxValue;
+        }
+    }
+
+    /// <summary>
+    /// Clock micros of the next deadline of any kind (minimum of <see cref="NextPollDeadlineMicros"/> and
+    /// <see cref="NextFlushDeadlineMicros"/>), or <see cref="long.MaxValue"/>.
+    /// </summary>
+    public long NextDeadlineMicros => Math.Min(NextPollDeadlineMicros, NextFlushDeadlineMicros);
+
+    /// <summary>
+    /// Relative time until <see cref="NextDeadlineMicros"/>, or <see cref="Timeout.InfiniteTimeSpan"/> when nothing is
+    /// scheduled (<see cref="TimeSpan.Zero"/> when already due).
+    /// </summary>
+    public TimeSpan NextDeadline
+    {
+        get
+        {
+            long deadline = NextDeadlineMicros;
+            if (deadline == long.MaxValue)
+            {
+                return Timeout.InfiniteTimeSpan;
+            }
+
+            long remaining = deadline - _clock.NowMicros;
+            return remaining <= 0 ? TimeSpan.Zero : TimeSpan.FromTicks(remaining * TimeSpan.TicksPerMicrosecond);
+        }
+    }
+
+    /// <summary>
+    /// Waits asynchronously until the client's peer publishes work (incoming packets, completions, foreign-thread sends)
+    /// or its next poll/flush/reconnect deadline arrives, bounded by <paramref name="maxWait"/>. Returns synchronously
+    /// (zero allocation) when work or a deadline is already due.
+    /// </summary>
+    /// <param name="maxWait">Upper bound on how long to wait (<see cref="Timeout.InfiniteTimeSpan"/> for no cap beyond <see cref="NextDeadline"/>).</param>
+    /// <param name="cancellationToken">Cancels the wait.</param>
+    /// <exception cref="ObjectDisposedException">The client is disposed.</exception>
+    public ValueTask WaitForWorkAsync(TimeSpan maxWait, CancellationToken cancellationToken = default)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        if (cancellationToken.IsCancellationRequested)
+        {
+            return ValueTask.FromCanceled(cancellationToken);
+        }
+
+        QuiclyPeer? active = _state is PeerState.Connected or PeerState.Closing
+            ? _peer
+            : _state == PeerState.Reconnecting
+                ? (_attemptInPlace ? _peer : _attempt)
+                : null;
+        if (active is { HasPendingWork: true })
+        {
+            return ValueTask.CompletedTask;
+        }
+
+        TimeSpan wait = NextDeadline;
+        if (maxWait != Timeout.InfiniteTimeSpan && (wait == Timeout.InfiniteTimeSpan || maxWait < wait))
+        {
+            wait = maxWait;
+        }
+
+        if (wait <= TimeSpan.Zero && wait != Timeout.InfiniteTimeSpan)
+        {
+            return ValueTask.CompletedTask;
+        }
+
+        return WaitOverride is { } hook ? hook(wait, cancellationToken) : _signal.WaitAsync(wait, cancellationToken);
+    }
+
+    /// <summary>
+    /// Waits asynchronously until the client's peer publishes work or its next poll/flush/reconnect deadline arrives.
+    /// </summary>
+    /// <param name="cancellationToken">Cancels the wait.</param>
+    /// <exception cref="ObjectDisposedException">The client is disposed.</exception>
+    public ValueTask WaitForWorkAsync(CancellationToken cancellationToken = default) =>
+        WaitForWorkAsync(Timeout.InfiniteTimeSpan, cancellationToken);
+
     /// <summary>The auth token presented by later reconnect attempts (starts as <see cref="ClientOptions.AuthToken"/>; copied).</summary>
     /// <exception cref="ArgumentException">Longer than 4 096 bytes.</exception>
     public ReadOnlyMemory<byte> AuthToken
@@ -172,7 +292,8 @@ public sealed class QuiclyClient : IDisposable
         PeerOptions peerOptions = options.PeerOptions.Clone();
         _autoFlushMicros = ToMicros(peerOptions.AutoFlushInterval);
         peerOptions.AutoFlushInterval = TimeSpan.Zero; // implemented by Poll, not by the peer
-        peerOptions.WorkSignal = _signal;              // a transport callback wakes the wait inside ConnectAsync
+        _signal.SetChained(peerOptions.WorkSignal);    // preserve any user-supplied WorkSignal while waking ConnectAsync/WaitForWorkAsync
+        peerOptions.WorkSignal = _signal;
         peerOptions.Validate();                        // the peer's own checks, before a transport is created
         _peerOptions = peerOptions;
         _clock = peerOptions.Clock ?? MonotonicClock.Instance;
@@ -258,6 +379,7 @@ public sealed class QuiclyClient : IDisposable
         }
 
         long now = _clock.NowMicros;
+        _signal.ConsumePending();
         switch (_state)
         {
             case PeerState.Connected:
@@ -279,6 +401,10 @@ public sealed class QuiclyClient : IDisposable
                     {
                         _nextAutoFlush = now + _autoFlushMicros;
                         peer.Flush();
+                    }
+                    else if (now >= peer.NextFlushDeadlineMicros)
+                    {
+                        peer.FlushDue();
                     }
                 }
 

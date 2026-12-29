@@ -224,6 +224,9 @@ public sealed unsafe partial class QuiclyPeer
         SetControlStreamId(TransportStreamId.None);
         _ignoreIncoming = false;
         _controlPool.Reset();
+        Volatile.Read(ref _directPool)?.Reset();
+        Array.Fill(_channelFlushDeadlines, long.MaxValue);
+        _hasChannelWindows = false;
         while (_pongs.TryDequeue(out _))
         {
         }

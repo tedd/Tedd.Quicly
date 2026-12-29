@@ -96,6 +96,30 @@ internal abstract class ChannelEngine : IDisposable
     /// <returns>The oldest queued stamp.</returns>
     public virtual long OldestQueuedStamp() => long.MaxValue;
 
+    /// <summary>
+    /// Whether this engine has transport-driven work that only a scheduler pass (<see cref="QuiclyPeer.Flush"/> or
+    /// <see cref="QuiclyPeer.FlushDue"/>) can consume — e.g., stream start/credit notices unblocking queued sends, owed
+    /// ReliableLatest acks, or Bulk control frames (any thread; default <see langword="false"/>).
+    /// </summary>
+    public virtual bool HasPassWork => false;
+
+    /// <summary>
+    /// Brings <paramref name="nextDeadline"/> forward when this engine has transport-driven pass work ready now or within
+    /// a bounded delay (game thread, end of <see cref="QuiclyPeer.Poll"/>; default: nothing).
+    /// </summary>
+    /// <param name="nowMicros">Clock micros of the Poll.</param>
+    /// <param name="nextDeadline">Flush deadline to lower.</param>
+    public virtual void LowerPassDeadline(long nowMicros, ref long nextDeadline)
+    {
+    }
+
+    /// <summary>
+    /// Whether channel <paramref name="channelIndex"/> has reached its <see cref="ChannelDefinition.AutoFlushOnFull"/>
+    /// threshold and should be flushed immediately after admission (game thread; default <see langword="false"/>).
+    /// </summary>
+    /// <param name="channelIndex">Dense channel index.</param>
+    public virtual bool ShouldAutoFlush(int channelIndex) => false;
+
     /// <summary>Adds what the engine holds for a channel (queued and in-flight messages and bytes) to its statistics (game thread). Default: nothing.</summary>
     /// <param name="channelIndex">Dense index of a channel of this engine.</param>
     /// <param name="statistics">The snapshot being filled.</param>

@@ -489,7 +489,7 @@ internal sealed unsafe partial class BulkEngine : ChannelEngine, IBulkCancelSink
     /// <see cref="QuiclyPeer.HasPendingWork"/> reports it. Game thread; from another thread the answer is advisory (the
     /// started flag and the progress bookkeeping are the game thread's own).
     /// </summary>
-    internal bool HasPassWork =>
+    public override bool HasPassWork =>
         !_control.IsEmpty || !_notices.IsEmpty || _sendsChanged || Volatile.Read(ref _cancelRequested) != 0 || OwesProgress();
 
     // Why: [ALG-01] Include _liveSends so QuiclyPeer.CanSkipFlush skips idle peers on tables with Bulk channels
@@ -506,7 +506,7 @@ internal sealed unsafe partial class BulkEngine : ChannelEngine, IBulkCancelSink
     /// </summary>
     /// <param name="now">Clock micros.</param>
     /// <param name="deadline">The flush deadline to lower.</param>
-    internal void LowerPassDeadline(long now, ref long deadline)
+    public override void LowerPassDeadline(long now, ref long deadline)
     {
         if (Volatile.Read(ref _urgentControl) != 0 || !_notices.IsEmpty || _sendsChanged || Volatile.Read(ref _cancelRequested) != 0
             || (_retiredPending < 0 && !_retired.IsEmpty))

@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
+using Tedd.Quicly.Core.Channels;
 using Tedd.Quicly.Core.Memory;
 using Tedd.Quicly.Core.Primitives;
 using Tedd.Quicly.Core.Session.Engines;
@@ -144,7 +145,7 @@ public sealed unsafe partial class QuiclyPeer
             DrainCompletionsMarking(); // a completion that reaches an engine here is the next Flush's to follow up
             if (_front is not null && (_hasHeldForeign || !_front.IsEmpty))
             {
-                bool immediate = DrainForeignSends();
+                bool immediate = DrainForeignSends(out int immediateChannel);
                 if (_sendWaiters.Count != 0)
                 {
                     RetrySendWaiters();
@@ -152,8 +153,8 @@ public sealed unsafe partial class QuiclyPeer
 
                 if (immediate && _state == PeerState.Connected)
                 {
-                    // An Immediate send from another thread: its scheduler pass runs here, on the game thread.
-                    FlushImmediate();
+                    // An Immediate or AutoFlushOnFull send from another thread: its scheduler pass runs here, on the game thread.
+                    FlushImmediate(immediateChannel);
                 }
             }
             else if (_sendWaiters.Count != 0)
@@ -209,7 +210,7 @@ public sealed unsafe partial class QuiclyPeer
                 RaiseTransitions(holdClosed: false);
             }
 
-            if (_passEngines && _state == PeerState.Connected)
+            if ((_passEngines || _hasChannelWindows) && _state == PeerState.Connected)
             {
                 LowerFlushDeadlineForPassWork(now);
             }
@@ -498,7 +499,7 @@ public sealed unsafe partial class QuiclyPeer
     }
 
     /// <summary>
-    /// Returns a retained payload, or the payload of a response from <see cref="SendRequestAsync"/>, to the pool (game
+    /// Returns a retained payload, or the payload of a response from <c>SendRequestAsync</c>, to the pool (game
     /// thread). Must be called exactly once per lease.
     /// </summary>
     /// <remarks>
@@ -603,6 +604,54 @@ public sealed unsafe partial class QuiclyPeer
         _queues.SetHandled(index, false);
         LimitCredit(index);
         return true;
+    }
+
+    /// <summary>
+    /// Registers an opt-in low-latency receive handler invoked directly on the transport callback thread before a message is
+    /// copied into the receive ring (zero hop, zero copy, zero allocation). Supported on
+    /// <see cref="Channels.ChannelMode.UnreliableUnordered"/>, <see cref="Channels.ChannelMode.UnreliableSequenced"/>,
+    /// <see cref="Channels.ChannelMode.ReliableOrdered"/> and <see cref="Channels.ChannelMode.ReliableUnordered"/> channels.
+    /// </summary>
+    /// <remarks>
+    /// <para>The handler returns <see langword="true"/> when it handled the message inline (suppressing the normal
+    /// ring/<see cref="Poll"/> delivery) or <see langword="false"/> to fall through to normal <see cref="Poll"/>/<see cref="Drain"/>
+    /// delivery. Compressed messages, multi-segment stream messages, and correlated <c>RequestResponse</c> responses always
+    /// bypass the transport handler and flow through <see cref="Poll"/>.</para>
+    /// <para><b>Thread safety.</b> Runs on the transport callback thread; MUST NOT block, allocate heavily, or call game-thread
+    /// peer members (<see cref="SendCopy"/>, <see cref="Poll"/>, <see cref="Flush"/>). To send an immediate datagram reply
+    /// directly from inside the handler, use <see cref="TrySendDatagramDirect"/>.</para>
+    /// </remarks>
+    /// <param name="channel">The channel id.</param>
+    /// <param name="handler">The transport-thread handler (one per channel).</param>
+    /// <exception cref="ArgumentException">The channel is not in the table.</exception>
+    /// <exception cref="NotSupportedException">The channel mode does not support transport-thread handlers (<see cref="Channels.ChannelMode.ReliableLatest"/> or <see cref="Channels.ChannelMode.Bulk"/>).</exception>
+    /// <exception cref="InvalidOperationException">The channel already has a transport handler.</exception>
+    public void RegisterTransportHandler(ushort channel, TransportMessageHandler handler)
+    {
+        ThrowIfDisposed();
+        ArgumentNullException.ThrowIfNull(handler);
+        int index = ChannelIndexOrThrow(channel);
+        ChannelMode mode = _core.GetChannel(index).Mode;
+        if (mode is ChannelMode.ReliableLatest or ChannelMode.Bulk)
+        {
+            throw new NotSupportedException($"Transport handlers are not supported on {mode} channels.");
+        }
+
+        if (!_core.RegisterTransportHandler(index, handler))
+        {
+            throw new InvalidOperationException($"Channel {channel} already has a transport handler.");
+        }
+    }
+
+    /// <summary>Removes the direct transport-thread receive handler of <paramref name="channel"/> (game thread).</summary>
+    /// <param name="channel">The channel id.</param>
+    /// <returns><see langword="false"/> when the channel had no transport handler.</returns>
+    /// <exception cref="ArgumentException">The channel is not in the table.</exception>
+    public bool UnregisterTransportHandler(ushort channel)
+    {
+        ThrowIfDisposed();
+        int index = ChannelIndexOrThrow(channel);
+        return _core.UnregisterTransportHandler(index);
     }
 
     private int ChannelIndexOrThrow(ushort channel)
@@ -1274,7 +1323,7 @@ public sealed unsafe partial class QuiclyPeer
     /// <see cref="Poll"/> will ever run <see cref="FinishClosed"/> afterwards. Every await the session layer hands out is
     /// released on this path, once, in this order: <see cref="SendAsync"/> and <see cref="FlushAsync"/> waiters were failed
     /// by <c>FailWaitersOnDispose</c> just before; then each engine releases its own, in mode order
-    /// (<see cref="ChannelEngine.OnDisposing"/>: a <see cref="SendRequestAsync"/> still waiting for its response fails with
+    /// (<see cref="ChannelEngine.OnDisposing"/>: a <c>SendRequestAsync</c> still waiting for its response fails with
     /// <see cref="ObjectDisposedException"/>, and a bulk transfer this end is sending ends
     /// <see cref="BulkStatus.Disconnected"/>); last, every outstanding <see cref="WaitAsync"/> on a tracked send completes
     /// <see cref="DeliveryStatus.Disconnected"/> (nothing drains the completion ring after this). A <c>ForeignSendRetry</c>

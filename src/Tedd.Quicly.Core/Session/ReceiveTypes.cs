@@ -53,6 +53,25 @@ public readonly struct ReceiveHeader
 public delegate void MessageHandler(QuiclyPeer peer, in ReceiveHeader header, ReadOnlySpan<byte> payload);
 
 /// <summary>
+/// Opt-in ultra-low-latency handler invoked inline on the <b>transport callback thread</b> before a received message is
+/// copied into a slab lease or queued into the receive ring (zero thread hop, zero copy).
+/// </summary>
+/// <remarks>
+/// <para><b>Contract (ADR 0008):</b> must never block, must never allocate on the hot path, must not touch game-thread-only
+/// peer APIs, and should finish within ~1 µs. To reply immediately without leaving the callback thread, call
+/// <see cref="QuiclyPeer.TrySendDatagramDirect"/> (for <see cref="Channels.ChannelMode.UnreliableUnordered"/> channels) or
+/// enqueue with <see cref="PeerOptions.ThreadSafeSend"/> enabled. Return <see langword="true"/> when the message has been
+/// completely handled (nothing is copied or queued for <see cref="QuiclyPeer.Poll"/>); return <see langword="false"/> to
+/// fall through to the normal game-thread <see cref="MessageHandler"/> / <see cref="QuiclyPeer.Drain"/> pipeline.</para>
+/// <para>Compressed messages always fall through to the game thread for bounded LZ4 decoding.</para>
+/// </remarks>
+/// <param name="peer">The peer the message arrived on.</param>
+/// <param name="header">The message header (valid only during the call).</param>
+/// <param name="payload">The raw payload slice straight from the transport buffer (valid only during the call).</param>
+/// <returns><see langword="true"/> if handled inline (skip ring/mailbox enqueue); <see langword="false"/> to pass to the game thread.</returns>
+public delegate bool TransportMessageHandler(QuiclyPeer peer, in ReceiveHeader header, ReadOnlySpan<byte> payload);
+
+/// <summary>
 /// A message taken with <see cref="QuiclyPeer.Drain"/>. Its payload stays valid until the message is passed to
 /// <see cref="QuiclyPeer.Release(ReadOnlySpan{ReceivedMessage})"/>; every drained message must be released exactly once.
 /// On a peer with its own private pool the payload also ends when the peer's memory is freed after

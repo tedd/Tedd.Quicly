@@ -235,6 +235,32 @@ public sealed class MsQuicTransportOptions
     /// <summary>Last-chance hook to adjust the client settings built by <see cref="CreateClientSettings"/>.</summary>
     public Action<MsQuicSettings>? ConfigureClientSettings { get; set; }
 
+    /// <summary>
+    /// Creates a low-latency <see cref="MsQuicTransportOptions"/> preset: <see cref="QUIC_EXECUTION_PROFILE.LOW_LATENCY"/>,
+    /// <see cref="MsQuicSettings.MaxAckDelayMs"/> = 1 ms, <see cref="MsQuicSettings.PacingEnabled"/> = <see langword="false"/>,
+    /// <see cref="MsQuicSettings.SendBufferingEnabled"/> = <see langword="false"/>, and an initial
+    /// <see cref="ClientPeerUnidiStreamCount"/> grant (default 16) so the server can send on reliable streams immediately
+    /// after admission without waiting for an extra client stream-credit round-trip.
+    /// </summary>
+    /// <param name="clientPeerUnidiStreamCount">Initial unidirectional streams granted to the server in transport parameters (default 16; set 0 to defer until after HelloAck).</param>
+    public static MsQuicTransportOptions LowLatency(ushort clientPeerUnidiStreamCount = 16) => new()
+    {
+        ExecutionProfile = QUIC_EXECUTION_PROFILE.LOW_LATENCY,
+        ClientPeerUnidiStreamCount = clientPeerUnidiStreamCount,
+        ConfigureServerSettings = static s =>
+        {
+            s.MaxAckDelayMs = 1;
+            s.PacingEnabled = false;
+            s.SendBufferingEnabled = false;
+        },
+        ConfigureClientSettings = static s =>
+        {
+            s.MaxAckDelayMs = 1;
+            s.PacingEnabled = false;
+            s.SendBufferingEnabled = false;
+        },
+    };
+
     /// <summary>The server posture: ARCHITECTURE section 7 defaults, pre-admission stream limits, server keep-alive.</summary>
     public MsQuicSettings CreateServerSettings()
     {

@@ -1074,6 +1074,16 @@ public sealed unsafe partial class QuiclyPeer
             return;
         }
 
+        if (DirectDatagramPool.IsDirectContext(context))
+        {
+            if (state.IsFinal() || (state == DatagramSendState.Sent && !_core.DatagramStatesReported))
+            {
+                Volatile.Read(ref _directPool)?.Release(context);
+            }
+
+            return;
+        }
+
         _core.OnTransportDatagramState(context, state);
     }
 

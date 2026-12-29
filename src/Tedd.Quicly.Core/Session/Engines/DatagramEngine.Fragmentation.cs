@@ -114,6 +114,8 @@ internal abstract unsafe partial class DatagramEngine
     /// <param name="slot">An entry of this engine's channel queues.</param>
     private bool IsFragment(int slot) => _partials is not null && _fragmentOwner[slot] >= 0;
 
+    private bool IsFragmentOwner(int slot) => _partials is not null && _fragmentOwner[slot] == slot;
+
     /// <summary>Refreshes the reassembly window from the application RTT (game thread, once per flush).</summary>
     /// <param name="nowMicros">Clock micros of this flush (unused; the window is time-independent).</param>
     private void RefreshReassemblyWindow(long nowMicros)
@@ -152,8 +154,9 @@ internal abstract unsafe partial class DatagramEngine
     /// The payload <see cref="Admit"/> prepared for its single-datagram attempt — the very bytes the fragments point into.
     /// This method owns it: it releases it when the message is refused, and commits it to the owner entry otherwise.
     /// </param>
+    /// <param name="existingSlot">Queued slot of the same key to supersede under <see cref="ChannelDefinition.CoalesceOnSend"/>, or -1.</param>
     /// <returns>The admission result.</returns>
-    private SendStatus AdmitFragmented(ref SendRequest request, int length, ref PreparedPayload payload)
+    private SendStatus AdmitFragmented(ref SendRequest request, int length, ref PreparedPayload payload, int existingSlot = -1)
     {
         ChannelDefinition channel = request.Channel;
         int dense = request.ChannelIndex;
@@ -219,6 +222,11 @@ internal abstract unsafe partial class DatagramEngine
 
         // Commit: nothing below fails.
         ref ChannelSendState send = ref _send[local];
+        if (existingSlot >= 0)
+        {
+            SupersedeQueued(local, ref send, existingSlot, ref counters);
+        }
+
         uint sequence = send.NextSequence;
         send.NextSequence = channel.SequenceBits == 16 ? (ushort)(sequence + 1) : sequence + 1;
         header.FragCount = (byte)count;
@@ -245,9 +253,16 @@ internal abstract unsafe partial class DatagramEngine
             entries.Sequences[slot] = sequence;
             if (expiry > 0)
             {
-                // Every fragment expires on its own, all from the same first scheduler pass (PeerCore.StampExpiry); the
-                // owner is never queued, so it carries no deadline.
-                _core.StampExpiry(slot, expiry);
+                if (channel.ExpiryFromSend || request.Options.ExpiryFromSend)
+                {
+                    _core.StampExpiryAbsolute(slot, _core.Clock.NowMicros + expiry);
+                }
+                else
+                {
+                    // Every fragment expires on its own, all from the same first scheduler pass (PeerCore.StampExpiry); the
+                    // owner is never queued, so it carries no deadline.
+                    _core.StampExpiry(slot, expiry);
+                }
             }
 
             _fragmentOwner[slot] = owner;
@@ -259,7 +274,21 @@ internal abstract unsafe partial class DatagramEngine
                 entry.Flags |= SendEntryFlags.Immediate;
             }
 
+            if (request.Options.DropWhenBlocked is { } dropOverride)
+            {
+                entry.InternalFlags |= SendEntry.InternalDropWhenBlockedSet;
+                if (dropOverride)
+                {
+                    entry.InternalFlags |= SendEntry.InternalDropWhenBlockedValue;
+                }
+            }
+
             links[slot] = -1;
+            if (_queuePrev is not null)
+            {
+                _queuePrev[slot] = send.QueueTail;
+            }
+
             if (send.QueueTail < 0)
             {
                 send.QueueHead = slot;
@@ -272,6 +301,12 @@ internal abstract unsafe partial class DatagramEngine
             send.QueueTail = slot;
             send.QueueCount++;
             send.QueueBytes += fragmentSize;
+            _queueWireBytes[local] += entries[slot].HeaderLength + fragmentSize;
+        }
+
+        if (_sendKeys[local] is { } sendKeys && sendKeys.TryGetOrAdd(header.Key, out int keySlot))
+        {
+            _queuedSlotByKey[local]![keySlot] = owner;
         }
 
         PeerCounters peer = _core.Counters;
@@ -394,7 +429,17 @@ internal abstract unsafe partial class DatagramEngine
     /// </summary>
     /// <param name="ownerSlot">The owner entry named by the caller's token.</param>
     /// <returns><see langword="true"/> when the message will complete canceled.</returns>
-    private bool TryCancelFragmented(int ownerSlot)
+    private bool TryCancelFragmented(int ownerSlot) => TryRemoveFragmented(ownerSlot, DeliveryStatus.Canceled);
+
+    private void SupersedeFragmented(int local, ref ChannelSendState send, int ownerSlot, ref ChannelSendCounters counters)
+    {
+        if (TryRemoveFragmented(ownerSlot, DeliveryStatus.Superseded))
+        {
+            counters.Superseded++;
+        }
+    }
+
+    private bool TryRemoveFragmented(int ownerSlot, DeliveryStatus finalStatus)
     {
         SendEntryTable entries = _core.Entries;
         int dense = _core.ChannelIndexOf(entries[ownerSlot].Channel);
@@ -403,7 +448,8 @@ internal abstract unsafe partial class DatagramEngine
             return false;
         }
 
-        ref ChannelSendState send = ref _send[_localOf[dense]];
+        int local = _localOf[dense];
+        ref ChannelSendState send = ref _send[local];
         NativeArray<int> links = entries.Next;
         // Every fragment must still be queued: a message the packer has already taken in part cannot be recalled.
         int queued = 0;
@@ -426,6 +472,7 @@ internal abstract unsafe partial class DatagramEngine
             return false;
         }
 
+        ClearSendKey(local, entries.Keys[ownerSlot], ownerSlot);
         int previous = -1;
         int next;
         for (int slot = send.QueueHead; slot >= 0; slot = next)
@@ -446,6 +493,16 @@ internal abstract unsafe partial class DatagramEngine
                 links[previous] = next;
             }
 
+            if (_queuePrev is not null)
+            {
+                if (next >= 0)
+                {
+                    _queuePrev[next] = previous;
+                }
+
+                _queuePrev[slot] = -1;
+            }
+
             if (send.QueueTail == slot)
             {
                 send.QueueTail = previous;
@@ -454,8 +511,9 @@ internal abstract unsafe partial class DatagramEngine
             ref SendEntry entry = ref entries[slot];
             send.QueueCount--;
             send.QueueBytes -= entry.Aux0;
+            _queueWireBytes[local] -= entry.HeaderLength + entry.Payload.Length;
             entry.Aux1 = Finished;
-            _core.QueueLocalCompletion(slot, DeliveryStatus.Canceled);
+            _core.QueueLocalCompletion(slot, finalStatus);
         }
 
         return true;
@@ -846,6 +904,32 @@ internal abstract unsafe partial class DatagramEngine
         {
             _core.ReturnReceive(in lease);
             return;
+        }
+
+        if (!header.Compressed && _core.TryGetTransportHandler(dense, out TransportMessageHandler? direct))
+        {
+            ReceiveHeader directHeader = new()
+            {
+                Channel = header.Channel,
+                Key = header.Key,
+                Sequence = header.Sequence,
+                Length = length,
+                RawLength = 0,
+                ReceivedMicros = nowMicros,
+                SenderTick = _core.CurrentSenderTick,
+                Epoch = _core.Epoch,
+                PeerIndex = _core.Peer.Index,
+                Flags = ReceiveFlags.Fragmented,
+            };
+            ReadOnlySpan<byte> span = length > 0 ? new ReadOnlySpan<byte>(_core.GetPointer(in lease), length) : default;
+            if (direct!(_core.Peer, in directHeader, span))
+            {
+                _core.ReturnReceive(in lease);
+                counters.Received++;
+                counters.Bytes += length;
+                _core.Counters.FragmentedMessagesReceived++;
+                return;
+            }
         }
 
         ReceiveEntry entry = default;

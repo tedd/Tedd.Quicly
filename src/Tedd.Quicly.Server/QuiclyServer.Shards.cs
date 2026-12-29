@@ -357,7 +357,7 @@ public sealed partial class QuiclyServer
         }
     }
 
-    private void FlushDenseShard(int shardIndex, ShardLane lane, long now, uint tick, bool isShardZero)
+    private void FlushDenseShard(int shardIndex, ShardLane lane, long now, uint tick, bool isShardZero, bool respectHoldWindows = false)
     {
         if (!isShardZero && Volatile.Read(ref lane.Work.HasPendingAdds) != 0)
         {
@@ -456,7 +456,14 @@ public sealed partial class QuiclyServer
                         lane.Owner.PeersFlushed++;
                     }
 
-                    peer.FlushAt(now, tick);
+                    if (respectHoldWindows)
+                    {
+                        peer.FlushDueAt(now, tick);
+                    }
+                    else
+                    {
+                        peer.FlushAt(now, tick);
+                    }
                     stale = true;
                     if (lane.Owner.DenseCount != count || !ReferenceEquals(lane.DensePeers[i], peer))
                     {
@@ -723,6 +730,11 @@ public sealed partial class QuiclyServer
         }
 
         FlushDenseShard(shardIndex, _shards![shardIndex], _clock.NowMicros, tick, isShardZero: false);
+    }
+
+    internal void FlushShardDue(int shardIndex, uint tick = 0)
+    {
+        FlushDenseShard(shardIndex, _shards![shardIndex], _clock.NowMicros, tick, isShardZero: false, respectHoldWindows: true);
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -1141,7 +1153,7 @@ public sealed partial class QuiclyServer
                             while (k < count && deadlines[k] <= now)
                             {
                                 int slot = denseSlots[k];
-                                FlushDenseIndex(lane, k, densePeers[k], isShardZero);
+                                FlushDenseIndex(lane, k, densePeers[k], now, isShardZero);
                                 count = lane.Owner.DenseCount;
                                 denseSlots = lane.DenseSlots;
                                 densePeers = lane.DensePeers;
@@ -1183,7 +1195,7 @@ public sealed partial class QuiclyServer
                 while (i < count && deadlines[i] <= now)
                 {
                     int slot = denseSlots[i];
-                    FlushDenseIndex(lane, i, densePeers[i], isShardZero);
+                    FlushDenseIndex(lane, i, densePeers[i], now, isShardZero);
                     count = lane.Owner.DenseCount;
                     denseSlots = lane.DenseSlots;
                     densePeers = lane.DensePeers;
@@ -1217,7 +1229,7 @@ public sealed partial class QuiclyServer
         }
     }
 
-    private void FlushDenseIndex(ShardLane lane, int idx, QuiclyPeer? peer, bool isShardZero)
+    private void FlushDenseIndex(ShardLane lane, int idx, QuiclyPeer? peer, long now, bool isShardZero)
     {
         if (peer is null || peer.IsDisposed)
         {
@@ -1234,7 +1246,7 @@ public sealed partial class QuiclyServer
             lane.Owner.PeersFlushed++;
         }
 
-        peer.Flush(_hostTick);
+        peer.FlushDueAt(now, _hostTick);
         if (idx < lane.Owner.DenseCount && ReferenceEquals(lane.DensePeers[idx], peer))
         {
             long d = peer.NextPollDeadlineMicros;

@@ -93,8 +93,11 @@ public sealed unsafe partial class QuiclyPeer
             || (_threadSafeSend && Volatile.Read(ref _gameThreadId) != threadId)
             || _sendWaiters.Count != 0
             || _flushWaiters.Count != 0
-            || (_latest is not null && _latest.HasUnsentControl)
+            || _hasChannelWindows
+            || (_latest is not null && _latest.HasPassWork)
             || (_bulk is not null && _bulk.HasFlushWork)
+            || (_ordered is not null && _ordered.HasPassWork)
+            || (_group is not null && _group.HasPassWork)
             || HasBulkObjectWork
             || (_gateOrdered is not null && _gateOrdered.HasCanceledRequests)
             || (_gate.RttMatters && _ping.SmoothedRtt != _gate.Rtt))

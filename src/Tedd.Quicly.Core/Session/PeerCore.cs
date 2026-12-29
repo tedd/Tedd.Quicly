@@ -81,6 +81,8 @@ internal sealed unsafe class PeerCore : IDisposable
     private readonly ChannelDefinition[] _channels;
     private readonly ChannelEngine?[] _engineByMode = new ChannelEngine?[ChannelEngines.ModeCount];
     private readonly ChannelEngine[] _engineByIndex;
+    private readonly TransportMessageHandler?[] _transportHandlers;
+    private int _transportHandlerCount;
     private ChannelEngine[] _activeEngines = [];
     private readonly NativeArray<ChannelSendCounters> _sendCounters;
     // Cold: written only when the game thread drains a datagram the transport dropped (CountTransportDrop).
@@ -158,6 +160,7 @@ internal sealed unsafe class PeerCore : IDisposable
         }
 
         _engineByIndex = new ChannelEngine[_channels.Length];
+        _transportHandlers = new TransportMessageHandler?[_channels.Length];
         _mailboxByIndex = new ReceiveMailbox?[_channels.Length];
         if (options.Allocator is { } shared)
         {
@@ -230,6 +233,7 @@ internal sealed unsafe class PeerCore : IDisposable
         SessionMaxMessageSize = role == PeerRole.Server ? options.MaxMessageSize : 0;
         FlushIntervalMicros = Math.Max(1, PeerOptions.ToMicros(options.FlushInterval));
         GroupMinIntervalMicros = PeerOptions.ToMicros(options.GroupMinInterval);
+        DropWhenBlockedDefault = options.DropWhenBlocked;
         _maxDatagramPayload = 0;
         _scheduleOrder = ComputeScheduleOrder(_channels);
         _localCompletions = new CompletionEntry[capacity];
@@ -377,6 +381,29 @@ internal sealed unsafe class PeerCore : IDisposable
         {
             _expiryWordLow = word;
         }
+    }
+
+    /// <summary>
+    /// Gives an admitted entry an already-resolved absolute expiry deadline (game thread; used when
+    /// <see cref="SendOptions.ExpiryFromSend"/> or <see cref="ChannelDefinition.ExpiryFromSend"/> anchors expiry at the
+    /// <c>Send*</c> call rather than at the first scheduler pass).
+    /// </summary>
+    /// <param name="slot">The entry.</param>
+    /// <param name="absoluteDeadlineMicros">Absolute deadline in clock micros (clamped below <see cref="UnresolvedDeadline"/>).</param>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public void StampExpiryAbsolute(int slot, long absoluteDeadlineMicros)
+    {
+        Debug.Assert((uint)slot < (uint)Entries.Capacity, "slot");
+        if (absoluteDeadlineMicros <= 0)
+        {
+            absoluteDeadlineMicros = 1;
+        }
+        else if (absoluteDeadlineMicros >= UnresolvedDeadline)
+        {
+            return;
+        }
+
+        Entries.Deadlines.Pointer[slot] = absoluteDeadlineMicros;
     }
 
     /// <summary>
@@ -605,6 +632,52 @@ internal sealed unsafe class PeerCore : IDisposable
 
     /// <summary>Where tracked completions are signalled.</summary>
     public CompletionMode CompletionMode { get; }
+
+    /// <summary>Peer-wide default for <see cref="PeerOptions.DropWhenBlocked"/> (overridable per channel and per send).</summary>
+    public bool DropWhenBlockedDefault { get; }
+
+    /// <summary>True when at least one channel has a direct transport-thread receive handler registered (any thread).</summary>
+    public bool HasTransportHandlers => Volatile.Read(ref _transportHandlerCount) != 0;
+
+    /// <summary>Registers a direct transport-thread receive handler for dense channel <paramref name="channelIndex"/> (game thread).</summary>
+    public bool RegisterTransportHandler(int channelIndex, TransportMessageHandler handler)
+    {
+        if (Volatile.Read(ref _transportHandlers[channelIndex]) is not null)
+        {
+            return false;
+        }
+
+        Volatile.Write(ref _transportHandlers[channelIndex], handler);
+        Interlocked.Increment(ref _transportHandlerCount);
+        return true;
+    }
+
+    /// <summary>Removes a direct transport-thread receive handler for dense channel <paramref name="channelIndex"/> (game thread).</summary>
+    public bool UnregisterTransportHandler(int channelIndex)
+    {
+        if (Volatile.Read(ref _transportHandlers[channelIndex]) is null)
+        {
+            return false;
+        }
+
+        Volatile.Write(ref _transportHandlers[channelIndex], null);
+        Interlocked.Decrement(ref _transportHandlerCount);
+        return true;
+    }
+
+    /// <summary>Reads the direct transport-thread handler for <paramref name="channelIndex"/>, if any (transport thread).</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public bool TryGetTransportHandler(int channelIndex, out TransportMessageHandler? handler)
+    {
+        if (Volatile.Read(ref _transportHandlerCount) == 0)
+        {
+            handler = null;
+            return false;
+        }
+
+        handler = Volatile.Read(ref _transportHandlers[channelIndex]);
+        return handler is not null;
+    }
 
     /// <summary>The flush interval in micros (resolves <see cref="ChannelDefinition.ExpiryTwiceFlushInterval"/>).</summary>
     public long FlushIntervalMicros { get; }
@@ -1176,8 +1249,12 @@ internal sealed unsafe class PeerCore : IDisposable
     /// <summary>The transport honours <see cref="TransportSendFlags.CancelOnBlocked"/> (any thread).</summary>
     public bool CancelOnBlockedHonoured => _cancelOnBlocked;
 
-    /// <summary>The peer raised our stream limits (transport thread).</summary>
-    public void NoteStreamCredit() => Interlocked.Increment(ref _streamCredit);
+    /// <summary>The peer raised our stream limits (transport thread): bumps generation and wakes the host to flush blocked streams.</summary>
+    public void NoteStreamCredit()
+    {
+        Interlocked.Increment(ref _streamCredit);
+        NoteTransportWork();
+    }
 
     /// <summary>A transport close was started (game thread).</summary>
     public void MarkTransportClosing() => _transportClosing = true;

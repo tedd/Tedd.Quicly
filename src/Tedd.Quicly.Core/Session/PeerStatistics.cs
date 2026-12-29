@@ -227,7 +227,7 @@ public struct PeerStatistics
     /// <summary>Partial reassemblies given up because they were not completed within 2 × RTT + 100 ms (PROTOCOL.md §7).</summary>
     public long ReassembliesExpired;
 
-    /// <summary>Requests sent with <see cref="QuiclyPeer.SendRequestAsync"/>.</summary>
+    /// <summary>Requests sent with <c>QuiclyPeer.SendRequestAsync</c>.</summary>
     public long RequestsSent;
 
     /// <summary>Requests that ended without a response because their timeout elapsed.</summary>

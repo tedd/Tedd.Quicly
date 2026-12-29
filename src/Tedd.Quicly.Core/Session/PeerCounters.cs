@@ -100,6 +100,12 @@ internal sealed class PeerCounters
     /// </summary>
     public long ThreadSafeSendDrops;
 
+    /// <summary>Direct datagrams submitted via <see cref="QuiclyPeer.TrySendDatagramDirect"/> from any thread.</summary>
+    public long DirectDatagramsSent;
+
+    /// <summary>Wire bytes of <see cref="DirectDatagramsSent"/>.</summary>
+    public long DirectDatagramBytesSent;
+
     // ---- game thread
 
     /// <summary>Pings sent (datagram and stream).</summary>
@@ -180,7 +186,7 @@ internal sealed class PeerCounters
     /// <summary>Fragments produced by the sender (each goes out as its own datagram).</summary>
     public long FragmentsSent;
 
-    /// <summary>Requests sent with <see cref="QuiclyPeer.SendRequestAsync"/>.</summary>
+    /// <summary>Requests sent with <c>QuiclyPeer.SendRequestAsync</c>.</summary>
     public long RequestsSent;
 
     /// <summary>Requests that ended without a response because their timeout elapsed.</summary>

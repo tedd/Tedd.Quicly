@@ -222,7 +222,25 @@ public sealed partial class QuiclyServer
             return;
         }
 
-        FlushShardZeroCore(now, tick);
+        FlushShardZeroCore(now, tick, respectHoldWindows: false);
+    }
+
+    internal void FlushShardZeroAutonomous()
+    {
+        long now = _cachedClock is not null ? _cachedClock.Refresh() : _clock.NowMicros;
+        FlushShardZeroCore(now, Volatile.Read(ref _hostTick), respectHoldWindows: true);
+    }
+
+    internal long GetCoordinatorNextDeadlineMicros()
+    {
+        if (Volatile.Read(ref _activationCount) != 0
+            || Volatile.Read(ref _decisionCount) != 0
+            || Volatile.Read(ref _pendingFinalizeCount) != 0)
+        {
+            return 0;
+        }
+
+        return Math.Min(NextPollDeadlineMicros, NextFlushDeadlineMicros);
     }
 
     private int PollShardZeroCore(long now, ref int budget)
@@ -236,11 +254,11 @@ public sealed partial class QuiclyServer
         return dispatched;
     }
 
-    private void FlushShardZeroCore(long now, uint tick)
+    private void FlushShardZeroCore(long now, uint tick, bool respectHoldWindows = false)
     {
         if (_shards is { } shards)
         {
-            FlushDenseShard(0, shards[0], now, tick, isShardZero: true);
+            FlushDenseShard(0, shards[0], now, tick, isShardZero: true, respectHoldWindows: respectHoldWindows);
             return;
         }
 
@@ -296,7 +314,15 @@ public sealed partial class QuiclyServer
                 else
                 {
                     _peersFlushed++;
-                    peer.FlushAt(now, tick);
+                    if (respectHoldWindows)
+                    {
+                        peer.FlushDueAt(now, tick);
+                    }
+                    else
+                    {
+                        peer.FlushAt(now, tick);
+                    }
+
                     stale = true;
                     if (!ReferenceEquals(_slots[slot].Peer, peer))
                     {
@@ -364,7 +390,7 @@ public sealed partial class QuiclyServer
                         {
                             int laneBit = BitOperations.TrailingZeroCount(due);
                             due &= due - 1;
-                            FlushSlot(slot + laneBit);
+                            FlushSlot(slot + laneBit, now);
                         }
 
                         block = Vector256.LoadUnsafe(ref d0, (nuint)slot);
@@ -390,7 +416,7 @@ public sealed partial class QuiclyServer
                         {
                             if (deadlines[k] <= now)
                             {
-                                FlushSlot(k);
+                                FlushSlot(k, now);
                             }
                         }
 
@@ -410,7 +436,7 @@ public sealed partial class QuiclyServer
             {
                 if (deadlines[slot] <= now)
                 {
-                    FlushSlot(slot);
+                    FlushSlot(slot, now);
                 }
 
                 earliest = Math.Min(earliest, deadlines[slot]);
@@ -424,8 +450,8 @@ public sealed partial class QuiclyServer
         }
     }
 
-    /// <summary>Flushes one peer for <see cref="FlushDue"/> and records its new deadlines.</summary>
-    private void FlushSlot(int slot)
+    /// <summary>Flushes one peer for <see cref="FlushDue"/> (respecting <see cref="Core.Channels.ChannelOptions.HoldUntilFlushWindow"/>) and records its new deadlines.</summary>
+    private void FlushSlot(int slot, long now)
     {
         if (_shardCount > 1 && Volatile.Read(ref _peerShard[slot]) != 0)
         {
@@ -440,7 +466,7 @@ public sealed partial class QuiclyServer
         }
 
         _peersFlushed++;
-        peer.Flush(_hostTick);
+        peer.FlushDueAt(now, _hostTick);
         if (ReferenceEquals(_slots[slot].Peer, peer))
         {
             UpdateDeadlines(slot, peer); // not when a completion continuation released the slot

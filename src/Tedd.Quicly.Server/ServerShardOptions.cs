@@ -104,11 +104,24 @@ public sealed class ServerShardOptions
     /// </summary>
     public CpuTopology? Topology { get; set; }
 
+    /// <summary>
+    /// When <see langword="true"/> and <see cref="Mode"/> is <see cref="ShardExecutionMode.AdaptiveAutonomous"/>,
+    /// Coordinator Shard 0 (admission, lifecycle events, and shard-0 peers) also runs on a dedicated autonomous worker
+    /// thread so the host does not need to call <see cref="QuiclyServer.PollAll"/> or <see cref="QuiclyServer.FlushAll"/>
+    /// manually. Default <see langword="false"/> (caller drives Coordinator Shard 0).
+    /// </summary>
+    public bool AutonomousCoordinator { get; set; }
+
     internal void Validate()
     {
         if (Mode > ShardExecutionMode.AdaptiveAutonomous)
         {
             throw new ArgumentException("Unknown shard execution mode.", nameof(Mode));
+        }
+
+        if (AutonomousCoordinator && Mode != ShardExecutionMode.AdaptiveAutonomous)
+        {
+            throw new ArgumentException("AutonomousCoordinator requires Mode == ShardExecutionMode.AdaptiveAutonomous.", nameof(AutonomousCoordinator));
         }
 
         OptionChecks.Range(MinShards, 1, 64, nameof(MinShards));

@@ -397,6 +397,19 @@ public sealed class PeerOptions
     internal Func<ChannelMode, ChannelEngine?>? EngineFactory { get; set; }
 
     /// <summary>
+    /// Creates a <see cref="PeerOptions"/> preset tuned for ultra-low-latency communication:
+    /// immediate <see cref="ChannelMode.ReliableLatest"/> acknowledgements (<see cref="AckDelay"/> = 0),
+    /// no group-stream churn delay (<see cref="GroupMinInterval"/> = 0), and a 1 ms default flush interval.
+    /// </summary>
+    /// <returns>A new low-latency <see cref="PeerOptions"/> instance that callers may customize further.</returns>
+    public static PeerOptions LowLatency() => new()
+    {
+        AckDelay = TimeSpan.Zero,
+        GroupMinInterval = TimeSpan.Zero,
+        FlushInterval = TimeSpan.FromMilliseconds(1),
+    };
+
+    /// <summary>
     /// An independent copy of these options, so a host can hand every peer its own instance instead of sharing one (and
     /// without copying property by property). Shallow: the copy shares the <see cref="Clock"/>, <see cref="Allocator"/>,
     /// <see cref="AllocatorOptions"/> and <see cref="WorkSignal"/> instances and the memory behind
@@ -502,7 +515,7 @@ public sealed class PeerOptions
     /// </summary>
     /// <remarks>
     /// Every caller reads 0 as "off" or "none" and nothing else: the request timeout of
-    /// <see cref="QuiclyPeer.SendRequestAsync"/> ("wait until the response arrives"), <see cref="HeartbeatTimeout"/>,
+    /// <c>QuiclyPeer.SendRequestAsync</c> ("wait until the response arrives"), <see cref="HeartbeatTimeout"/>,
     /// <see cref="StreamIdleTimeout"/>, <see cref="GroupMinInterval"/> and <see cref="CloseLinger"/> ("disabled"),
     /// <see cref="AckDelay"/> ("acknowledge at once"), and the options <see cref="Validate"/> requires to be positive
     /// (<see cref="PingInterval"/>, <see cref="FastPingInterval"/>, <see cref="AdmissionTimeout"/>,

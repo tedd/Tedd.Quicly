@@ -64,7 +64,14 @@ public sealed class ChannelDefinition
         int maxGroups,
         int groupMaxBytes,
         KeySpace keySpace,
-        int minCompressSize)
+        int minCompressSize,
+        long flushWindowMicros = 0,
+        bool holdUntilFlushWindow = false,
+        bool coalesceOnSend = false,
+        bool autoFlushOnFull = false,
+        int autoFlushBytes = 0,
+        bool expiryFromSend = false,
+        bool? dropWhenBlocked = null)
     {
         Id = id;
         Name = name;
@@ -86,6 +93,13 @@ public sealed class ChannelDefinition
         GroupMaxBytes = groupMaxBytes;
         KeySpace = keySpace;
         MinCompressSize = minCompressSize;
+        FlushWindowMicros = flushWindowMicros;
+        HoldUntilFlushWindow = holdUntilFlushWindow;
+        CoalesceOnSend = coalesceOnSend;
+        AutoFlushOnFull = autoFlushOnFull;
+        AutoFlushBytes = autoFlushBytes;
+        ExpiryFromSend = expiryFromSend;
+        DropWhenBlocked = dropWhenBlocked;
 
         HasSequence = mode is ChannelMode.UnreliableSequenced or ChannelMode.ReliableLatest || fragmentation;
         IsDatagramMode = mode is ChannelMode.UnreliableUnordered or ChannelMode.UnreliableSequenced or ChannelMode.ReliableLatest;
@@ -166,6 +180,27 @@ public sealed class ChannelDefinition
 
     /// <summary>Payloads shorter than this are sent uncompressed.</summary>
     public int MinCompressSize { get; }
+
+    /// <summary>Sender-local flush window in microseconds (0 = manual <c>Flush</c> only; excluded from wire table hash).</summary>
+    public long FlushWindowMicros { get; }
+
+    /// <summary>When <see langword="true"/>, unrelated immediate sends do not flush this channel before its window elapses.</summary>
+    public bool HoldUntilFlushWindow { get; }
+
+    /// <summary>Sender-side per-key coalescing of queued unsent messages (always true for ReliableLatest; opt-in for keyed UnreliableSequenced).</summary>
+    public bool CoalesceOnSend { get; }
+
+    /// <summary>Automatically flush this channel when queued bytes reach a full transmission unit.</summary>
+    public bool AutoFlushOnFull { get; }
+
+    /// <summary>Custom byte threshold for <see cref="AutoFlushOnFull"/> (0 = mode default).</summary>
+    public int AutoFlushBytes { get; }
+
+    /// <summary>When <see langword="true"/>, send expiry counts from the <c>Send*</c> call instead of the first scheduler pass.</summary>
+    public bool ExpiryFromSend { get; }
+
+    /// <summary>Per-channel override of <see cref="Session.PeerOptions.DropWhenBlocked"/> for unreliable datagram channels.</summary>
+    public bool? DropWhenBlocked { get; }
 
     /// <summary>Datagram frames carry a sequence field (UnreliableSequenced, ReliableLatest, or any fragmenting channel).</summary>
     public bool HasSequence { get; }

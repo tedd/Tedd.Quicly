@@ -80,6 +80,9 @@ public sealed unsafe partial class QuiclyPeer : IDisposable
     private int _freed;
     private bool _disposed;
     private Exception? _lastFault;
+    private readonly long[] _channelFlushDeadlines;
+    private bool _hasChannelWindows;
+    private DirectDatagramPool? _directPool;
 
     private QuiclyPeer(PeerRole role, ChannelTable table, PeerOptions options, IPeerAdmission? admission, ReadOnlySpan<byte> authToken)
     {
@@ -122,6 +125,8 @@ public sealed unsafe partial class QuiclyPeer : IDisposable
         _core = new PeerCore(this, role, table, options);
         _receiveReturnByteThreshold = Math.Max(64, _core.ReceiveBudgetBytes >> 2);
         _handlers = new MessageHandler?[_core.ChannelCount];
+        _channelFlushDeadlines = new long[_core.ChannelCount];
+        Array.Fill(_channelFlushDeadlines, long.MaxValue);
         _credited = _core.Credit.EnabledChannels;
         // Built here, never inside Poll: the drain queues are native memory sized once (ARCHITECTURE.md §3).
         // The class of a channel comes from its definition, not from the engines: they (and their mailboxes) do not exist yet.
@@ -159,8 +164,9 @@ public sealed unsafe partial class QuiclyPeer : IDisposable
         _latest = _core.GetEngine(ChannelMode.ReliableLatest) as ReliableLatestEngine;
         _bulk = _core.GetEngine(ChannelMode.Bulk) as BulkEngine;
         _ordered = _core.GetEngine(ChannelMode.ReliableOrdered) as ReliableOrderedEngine;
+        _group = _core.GetEngine(ChannelMode.ReliableUnordered) as GroupStreamEngine;
         _customEngines = options.EngineFactory is not null;
-        _passEngines = _latest is not null || _bulk is not null;
+        _passEngines = _latest is not null || _bulk is not null || _ordered is not null || _group is not null;
     }
 
     /// <summary>
@@ -362,8 +368,8 @@ public sealed unsafe partial class QuiclyPeer : IDisposable
         statistics.BulkProgressOverClaims = c.BulkProgressOverClaims;
         statistics.BulkCancelsIgnored = c.BulkCancelsIgnored;
         statistics.ControlSendFailures = c.ControlSendFailures + Volatile.Read(ref c.PongSendFailures);
-        statistics.DatagramsSent = c.DatagramsSent;
-        statistics.DatagramBytesSent = c.DatagramBytesSent;
+        statistics.DatagramsSent = c.DatagramsSent + Volatile.Read(ref c.DirectDatagramsSent);
+        statistics.DatagramBytesSent = c.DatagramBytesSent + Volatile.Read(ref c.DirectDatagramBytesSent);
         statistics.ContainersSent = c.ContainersSent;
         statistics.MessagesPacked = c.MessagesPacked;
         statistics.StreamSends = c.StreamSends;
@@ -502,7 +508,7 @@ public sealed unsafe partial class QuiclyPeer : IDisposable
     /// </summary>
     /// <remarks>
     /// The peer does not track the payloads the application holds (a lease from <see cref="Retain"/>, a message from
-    /// <see cref="Drain"/>, a response from <see cref="SendRequestAsync"/>) and does not return them here. Over a private
+    /// <see cref="Drain"/>, a response from <c>SendRequestAsync</c>) and does not return them here. Over a private
     /// pool (no <see cref="PeerOptions.Allocator"/>) they are freed with the peer: their payload is invalid once the
     /// peer's memory is freed, and a later <see cref="Release(in ReceiveLease)"/> is a no-op, so release them first. Over
     /// a shared pool (<see cref="PeerOptions.Allocator"/>; every peer of a server) they stay rented and valid, and each
@@ -602,6 +608,7 @@ public sealed unsafe partial class QuiclyPeer : IDisposable
         _core.Dispose();
         AbortReceivingBulkObjects(BulkStatus.Disconnected);
         _controlPool.Dispose();
+        Interlocked.Exchange(ref _directPool, null)?.Dispose();
         _queues.Dispose();
         _pongs.Dispose();
         _streamPings.Dispose();

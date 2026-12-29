@@ -15,8 +15,11 @@ public sealed unsafe partial class QuiclyPeer
     /// <summary>The Bulk engine, whose work for its next pass (control frames, stream notices, progress owed, started and cancelled transfers) is part of <see cref="HasPendingWork"/>; null without such a channel.</summary>
     private readonly BulkEngine? _bulk;
 
-    /// <summary>The ReliableOrdered engine (owns RequestResponse timeouts); null without such a channel.</summary>
+    /// <summary>The ReliableOrdered engine (owns RequestResponse timeouts and stream-start pass work); null without such a channel.</summary>
     private readonly ReliableOrderedEngine? _ordered;
+
+    /// <summary>The ReliableUnordered group-stream engine (owns stream-start/credit pass work); null without such a channel.</summary>
+    private readonly GroupStreamEngine? _group;
 
     /// <summary>True when a custom <see cref="PeerOptions.EngineFactory"/> may override <see cref="ChannelEngine.RunPollDeadlines"/>.</summary>
     private readonly bool _customEngines;
@@ -106,7 +109,11 @@ public sealed unsafe partial class QuiclyPeer
     // Engine work only a scheduler pass consumes: only a Connected peer runs a pass.
     private bool HasWorkNow(long now) =>
         HasQueuedPollWork()
-        || (_state == PeerState.Connected && (_latest is { HasUnsentControl: true } || _bulk is { HasPassWork: true }))
+        || (_state == PeerState.Connected
+            && (_latest is { HasPassWork: true }
+                || _bulk is { HasPassWork: true }
+                || _ordered is { HasPassWork: true }
+                || _group is { HasPassWork: true }))
         || _nextDeadlineMicros <= now;
 
     /// <summary>
@@ -134,8 +141,23 @@ public sealed unsafe partial class QuiclyPeer
     private void LowerFlushDeadlineForPassWork(long now)
     {
         long deadline = _engineDeadline;
-        _latest?.LowerControlDeadline(now, ref deadline);
+        _latest?.LowerPassDeadline(now, ref deadline);
         _bulk?.LowerPassDeadline(now, ref deadline);
+        _ordered?.LowerPassDeadline(now, ref deadline);
+        _group?.LowerPassDeadline(now, ref deadline);
+        if (_hasChannelWindows)
+        {
+            long[] deadlines = _channelFlushDeadlines;
+            for (int i = 0; i < deadlines.Length; i++)
+            {
+                long d = deadlines[i];
+                if (d < deadline)
+                {
+                    deadline = d;
+                }
+            }
+        }
+
         _engineDeadline = deadline;
     }
 

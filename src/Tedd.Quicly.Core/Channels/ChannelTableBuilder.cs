@@ -223,10 +223,41 @@ public sealed class ChannelTableBuilder
             throw Error(who,$"MinCompressSize must not be negative (was {minCompressSize}).");
         }
 
+        if (o.FlushWindowMicros < 0)
+        {
+            throw Error(who, $"FlushWindowMicros must not be negative (was {o.FlushWindowMicros}).");
+        }
+
+        bool coalesceOnSend = o.CoalesceOnSend ?? latest;
+        if (latest && !coalesceOnSend)
+        {
+            throw Error(who, "ReliableLatest channels always coalesce on send; CoalesceOnSend cannot be turned off.");
+        }
+
+        if (coalesceOnSend && !latest)
+        {
+            if (mode != ChannelMode.UnreliableSequenced || !keyed)
+            {
+                throw Error(who, "CoalesceOnSend requires a keyed UnreliableSequenced or ReliableLatest channel.");
+            }
+        }
+
+        int autoFlushBytes = o.AutoFlushBytes ?? 0;
+        if (autoFlushBytes < 0 || autoFlushBytes > ChannelDefinition.BulkMaxMessageSize)
+        {
+            throw Error(who, $"AutoFlushBytes must be in 0..{ChannelDefinition.BulkMaxMessageSize} (was {autoFlushBytes}).");
+        }
+
+        if (o.DropWhenBlocked.HasValue && !unreliable)
+        {
+            throw Error(who, $"DropWhenBlocked override applies only to UnreliableUnordered or UnreliableSequenced channels (was {mode}).");
+        }
+
         return new ChannelDefinition(
             (ushort)id, name, nameUtf8, mode, keyed, sequenceBits, o.Fragmentation, o.Compression, o.RequestResponse, coalesce,
             o.Priority, maxMessageSize, queueLimitBytes, expiryMicros, maxKeys, maxReassemblies, maxGroups, groupMaxBytes,
-            keySpace, minCompressSize);
+            keySpace, minCompressSize, o.FlushWindowMicros, o.HoldUntilFlushWindow, coalesceOnSend, o.AutoFlushOnFull,
+            autoFlushBytes, o.ExpiryFromSend, o.DropWhenBlocked);
     }
 
     private static ArgumentException Error(string who, string rule) => new($"{who}: {rule}");

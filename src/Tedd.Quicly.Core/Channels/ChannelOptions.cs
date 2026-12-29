@@ -64,4 +64,60 @@ public sealed class ChannelOptions
 
     /// <summary>Payloads shorter than this are always sent uncompressed. Default 64.</summary>
     public int? MinCompressSize { get; set; }
+
+    /// <summary>
+    /// Sender-local flush window in microseconds; 0 (the default) transmits buffered sends only on an explicit
+    /// <see cref="Session.QuiclyPeer.Flush"/>. When positive, the first buffered or <see cref="Session.SendMode.Windowed"/>
+    /// send entering an empty channel queue arms <see cref="Session.QuiclyPeer.NextFlushDeadlineMicros"/> for
+    /// <c>now + FlushWindowMicros</c> (not part of the wire table hash).
+    /// </summary>
+    public long FlushWindowMicros { get; set; }
+
+    /// <summary>
+    /// When <see langword="true"/>, an <see cref="Session.SendMode.Immediate"/> send on another channel — or a deadline-driven
+    /// <see cref="Session.QuiclyPeer.FlushDue"/> before this channel's window elapses — does not prematurely flush this
+    /// channel's cached queue, allowing coalescing and batching to accumulate for the full window. An explicit
+    /// <see cref="Session.QuiclyPeer.Flush"/>, an <see cref="Session.SendMode.Immediate"/> send on this channel, or
+    /// <see cref="AutoFlushOnFull"/> still transmits it immediately. Default <see langword="false"/> (opportunistic
+    /// piggybacking; not part of the wire table hash).
+    /// </summary>
+    public bool HoldUntilFlushWindow { get; set; }
+
+    /// <summary>
+    /// Sender-side coalescing per key: admitting a newer message for a key that already has an unsent message queued on this
+    /// channel replaces the older queued message (<see cref="Threading.DeliveryStatus.Superseded"/>) instead of transmitting
+    /// both. Always <see langword="true"/> for <see cref="ChannelMode.ReliableLatest"/>; opt-in (<see langword="false"/> by
+    /// default) for keyed <see cref="ChannelMode.UnreliableSequenced"/> channels. Requires <see cref="Keyed"/> (not part of
+    /// the wire table hash).
+    /// </summary>
+    public bool? CoalesceOnSend { get; set; }
+
+    /// <summary>
+    /// When <see langword="true"/>, admitting a buffered or windowed message that fills a transmission unit automatically
+    /// flushes this channel without waiting for the flush window or an explicit <see cref="Session.QuiclyPeer.Flush"/>:
+    /// reaching <see cref="AutoFlushBytes"/> (or the current max datagram payload for datagram modes, <see cref="GroupMaxBytes"/>
+    /// when a group seals for <see cref="ChannelMode.ReliableUnordered"/>, or 4 KiB for <see cref="ChannelMode.ReliableOrdered"/>).
+    /// Default <see langword="false"/> (not part of the wire table hash).
+    /// </summary>
+    public bool AutoFlushOnFull { get; set; }
+
+    /// <summary>
+    /// Optional byte threshold for <see cref="AutoFlushOnFull"/> (0 or <see langword="null"/> uses the mode default:
+    /// current max datagram payload for datagrams, <see cref="GroupMaxBytes"/> for group streams, 4 KiB for ordered streams).
+    /// Not part of the wire table hash.
+    /// </summary>
+    public int? AutoFlushBytes { get; set; }
+
+    /// <summary>
+    /// When <see langword="true"/>, <see cref="ExpiryMicros"/> (and <see cref="Session.SendOptions.ExpiryMicros"/>) is counted
+    /// from the <c>Send*</c> call itself rather than from the first scheduler pass after admission. Default <see langword="false"/>
+    /// (PROTOCOL.md §4.5 first-pass anchor; not part of the wire table hash).
+    /// </summary>
+    public bool ExpiryFromSend { get; set; }
+
+    /// <summary>
+    /// Per-channel override of <see cref="Session.PeerOptions.DropWhenBlocked"/> for unreliable datagram channels
+    /// (<see langword="null"/> inherits the peer option; not part of the wire table hash).
+    /// </summary>
+    public bool? DropWhenBlocked { get; set; }
 }

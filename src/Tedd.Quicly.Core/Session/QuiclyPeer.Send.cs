@@ -18,6 +18,11 @@ public sealed unsafe partial class QuiclyPeer
     /// <summary>Most payload pages of one <see cref="SendGather"/>.</summary>
     public const int MaxGatherSegments = 8;
 
+    private const byte ForeignFlagExpiryFromSend = 1;
+    private const byte ForeignFlagDropWhenBlockedSet = 2;
+    private const byte ForeignFlagDropWhenBlockedValue = 4;
+    private const byte ForeignFlagIsResponse = 8;
+
     private bool _threadSafeSend;
     private MpscRing<ForeignSend>? _front;
     private ForeignSend _heldForeign;
@@ -60,6 +65,101 @@ public sealed unsafe partial class QuiclyPeer
     {
         ThrowIfDisposed();
         _core.ReturnSend(in lease);
+    }
+
+    /// <summary>
+    /// Encodes and submits a single <see cref="ChannelMode.UnreliableUnordered"/> datagram directly to the transport from
+    /// <em>any</em> thread — including inline inside a <see cref="TransportMessageHandler"/> on the transport callback
+    /// thread — without queuing through the game thread or waiting for <see cref="Flush"/>. Zero GC allocations in steady
+    /// state (uses a lock-free per-peer native buffer pool allocated lazily on first call).
+    /// </summary>
+    /// <remarks>
+    /// Supports uncompressed, non-fragmenting <see cref="ChannelMode.UnreliableUnordered"/> channels whose encoded frame
+    /// fits within both the current <see cref="Transport.TransportCapabilities.MaxDatagramPayload"/> and 1 536 bytes. Returns
+    /// <see cref="SendStatus.NotConnected"/> when the peer is not admitted, closing, or disposed, and
+    /// <see cref="SendStatus.OutOfBuffers"/> if all 32 concurrent direct slots are in flight.
+    /// </remarks>
+    /// <param name="header">Channel and optional key.</param>
+    /// <param name="payload">The payload bytes (copied into a pinned native slot before returning).</param>
+    /// <param name="priority">When <see langword="true"/> (default), marks the datagram with <see cref="Transport.TransportSendFlags.Priority"/>.</param>
+    /// <param name="dropWhenBlocked">Optional per-call override for <see cref="PeerOptions.DropWhenBlocked"/>.</param>
+    /// <returns>The submission result (direct sends are untracked).</returns>
+    /// <exception cref="ArgumentOutOfRangeException">The channel is keyed and the key exceeds 2^62 − 1.</exception>
+    public SendResult TrySendDatagramDirect(in SendHeader header, ReadOnlySpan<byte> payload, bool priority = true, bool? dropWhenBlocked = null)
+    {
+        if (_disposed || IsFreed || !_core.IsAdmitted || _core.IsTransportClosing || _core.IsTransportClosed)
+        {
+            return SendResult.Rejected(SendStatus.NotConnected);
+        }
+
+        Transport.ITransport? transport = Volatile.Read(ref _transport);
+        if (transport is null)
+        {
+            return SendResult.Rejected(SendStatus.NotConnected);
+        }
+
+        int index = _core.ChannelIndexOf(header.Channel);
+        if (index < 0)
+        {
+            return SendResult.Rejected(SendStatus.InvalidChannel);
+        }
+
+        ChannelDefinition channel = _core.GetChannel(index);
+        if (channel.Mode != ChannelMode.UnreliableUnordered || channel.Fragmentation || channel.Compression != ChannelCompression.None)
+        {
+            return SendResult.Rejected(SendStatus.NotSupported);
+        }
+
+        if (channel.Keyed && header.Key > VarInt.MaxValue)
+        {
+            ThrowKeyOutOfRange(header.Key);
+        }
+
+        if (!_core.DatagramsEnabled)
+        {
+            return SendResult.Rejected(SendStatus.NotSupported);
+        }
+
+        if (payload.Length > _core.EffectiveMaxMessageSize(channel))
+        {
+            return SendResult.Rejected(SendStatus.TooLarge);
+        }
+
+        Transport.TransportSendFlags flags = priority ? Transport.TransportSendFlags.Priority : Transport.TransportSendFlags.None;
+        bool effectiveDrop = dropWhenBlocked ?? channel.DropWhenBlocked ?? _dropWhenBlocked;
+        if (effectiveDrop && _core.CancelOnBlockedHonoured)
+        {
+            flags |= Transport.TransportSendFlags.CancelOnBlocked;
+        }
+
+        DirectDatagramPool pool = GetOrCreateDirectPool();
+        SendStatus status = pool.TrySend(transport, channel, header.Key, payload, _core.MaxDatagramPayload, flags, out int wireBytes);
+        if (status == SendStatus.Admitted)
+        {
+            Interlocked.Increment(ref _core.Counters.DirectDatagramsSent);
+            Interlocked.Add(ref _core.Counters.DirectDatagramBytesSent, wireBytes);
+        }
+
+        return new SendResult(status, default);
+    }
+
+    private DirectDatagramPool GetOrCreateDirectPool()
+    {
+        DirectDatagramPool? pool = Volatile.Read(ref _directPool);
+        if (pool is not null)
+        {
+            return pool;
+        }
+
+        DirectDatagramPool created = new();
+        DirectDatagramPool? existing = Interlocked.CompareExchange(ref _directPool, created, null);
+        if (existing is not null)
+        {
+            created.Dispose();
+            return existing;
+        }
+
+        return created;
     }
 
     /// <summary>Sends a copy of <paramref name="payload"/> (the span may be reused as soon as the call returns).</summary>
@@ -228,7 +328,7 @@ public sealed unsafe partial class QuiclyPeer
     /// Sends a request on a <see cref="Channels.ChannelDefinition.RequestResponse"/> channel and waits for the peer's
     /// response (PROTOCOL.md §3.1, §4.3: the only application-level acknowledgement in v1). The frame carries an odd
     /// <c>RequestId</c> from the channel's counter and the peer answers with <c>RequestId + 1</c>
-    /// (<see cref="Respond"/>); the response is matched on the game thread inside <see cref="Poll"/> — or inside
+    /// (<c>Respond</c>); the response is matched on the game thread inside <see cref="Poll"/> — or inside
     /// <see cref="Flush"/>, which is where timeouts are processed as well — and never reaches the channel's
     /// <see cref="MessageHandler"/>.
     /// </summary>
@@ -257,12 +357,30 @@ public sealed unsafe partial class QuiclyPeer
     /// </returns>
     /// <exception cref="ArgumentException">The channel is not in the table.</exception>
     /// <exception cref="ArgumentOutOfRangeException"><paramref name="timeout"/> is negative, or the channel is keyed and the key exceeds 2^62 − 1.</exception>
-    public ValueTask<ReceiveLease> SendRequestAsync(in SendHeader header, ReadOnlyMemory<byte> payload, TimeSpan timeout, CancellationToken cancellationToken = default)
+    public ValueTask<ReceiveLease> SendRequestAsync(in SendHeader header, ReadOnlyMemory<byte> payload, TimeSpan timeout, CancellationToken cancellationToken = default) =>
+        SendRequestAsync(in header, payload, timeout, default, cancellationToken);
+
+    /// <summary>
+    /// Sends a request on a <see cref="Channels.ChannelDefinition.RequestResponse"/> channel with explicit
+    /// <see cref="SendOptions"/> (for example <see cref="SendOptions.Immediate"/> to transmit the request immediately without
+    /// waiting for <see cref="Flush"/>, or <see cref="SendOptions.Windowed(long)"/> to bound batching delay) and waits for
+    /// the peer's response.
+    /// </summary>
+    /// <param name="header">Channel and key.</param>
+    /// <param name="payload">The request.</param>
+    /// <param name="timeout">How long to wait for the response; <see cref="TimeSpan.Zero"/> waits indefinitely.</param>
+    /// <param name="options">Send scheduling and expiry options (for example <see cref="SendOptions.Immediate"/>).</param>
+    /// <param name="cancellationToken">Cancels the <em>wait</em>, never the send (ADR 0004).</param>
+    /// <returns>The response payload (release it with <see cref="Release(in ReceiveLease)"/>).</returns>
+    /// <exception cref="ArgumentException">The channel is not in the table.</exception>
+    /// <exception cref="ArgumentOutOfRangeException"><paramref name="timeout"/> is negative, or the channel is keyed and the key exceeds 2^62 − 1.</exception>
+    public ValueTask<ReceiveLease> SendRequestAsync(in SendHeader header, ReadOnlyMemory<byte> payload, TimeSpan timeout, SendOptions options, CancellationToken cancellationToken = default)
     {
         ThrowIfDisposed();
         ArgumentOutOfRangeException.ThrowIfLessThan(timeout, TimeSpan.Zero);
         int index = ChannelIndexOrThrow(header.Channel);
-        if (_core.GetChannel(index).Keyed && header.Key > VarInt.MaxValue)
+        ChannelDefinition channel = _core.GetChannel(index);
+        if (channel.Keyed && header.Key > VarInt.MaxValue)
         {
             ThrowKeyOutOfRange(header.Key);
         }
@@ -278,23 +396,47 @@ public sealed unsafe partial class QuiclyPeer
         }
 
         SendRequest request = default;
-        request.Channel = _core.GetChannel(index);
+        request.Channel = channel;
         request.ChannelIndex = index;
         request.Key = header.Key;
         request.Kind = SendPayloadKind.Borrowed;
         request.Borrowed = payload;
         request.Length = payload.Length;
-        _core.MarkChannelDirty(index);
-        return _core.GetEngine(index).SendRequestAsync(ref request, PeerOptions.ToMicros(timeout), cancellationToken);
+        request.Options = options;
+        ValueTask<ReceiveLease> task = _core.GetEngine(index).SendRequestAsync(ref request, PeerOptions.ToMicros(timeout), cancellationToken);
+        if (!task.IsCompleted)
+        {
+            _core.MarkChannelDirty(index);
+            PostAdmit(index, channel, in options);
+        }
+
+        return task;
     }
 
     /// <summary>Answers a request received on a request/response channel (routed to the channel's engine).</summary>
     /// <param name="request">The request's header.</param>
     /// <param name="payload">The response (copied).</param>
     /// <returns>The admission result.</returns>
-    public SendResult Respond(in ReceiveHeader request, ReadOnlySpan<byte> payload)
+    public SendResult Respond(in ReceiveHeader request, ReadOnlySpan<byte> payload) =>
+        Respond(in request, payload, default);
+
+    /// <summary>
+    /// Answers a request received on a request/response channel with explicit <see cref="SendOptions"/> (for example
+    /// <see cref="SendOptions.Immediate"/> to transmit the response immediately without waiting for <see cref="Flush"/>).
+    /// Supports calls from any thread when <see cref="PeerOptions.ThreadSafeSend"/> is enabled (untracked).
+    /// </summary>
+    /// <param name="request">The request's header.</param>
+    /// <param name="payload">The response (copied).</param>
+    /// <param name="options">Send scheduling, tracking and expiry options.</param>
+    /// <returns>The admission result.</returns>
+    public SendResult Respond(in ReceiveHeader request, ReadOnlySpan<byte> payload, SendOptions options)
     {
         ThrowIfDisposed();
+        if (_threadSafeSend && Environment.CurrentManagedThreadId != Volatile.Read(ref _gameThreadId))
+        {
+            return SubmitForeignResponse(in request, payload, in options);
+        }
+
         int index = _core.ChannelIndexOf(request.Channel);
         if (index < 0)
         {
@@ -306,20 +448,25 @@ public sealed unsafe partial class QuiclyPeer
             return SendResult.Rejected(SendStatus.NotConnected);
         }
 
+        ChannelDefinition channel = _core.GetChannel(index);
         SendRequest response = default;
-        response.Channel = _core.GetChannel(index);
+        response.Channel = channel;
         response.ChannelIndex = index;
         response.Key = request.Key;
         response.Kind = SendPayloadKind.Copy;
         response.Source = payload;
         response.Length = payload.Length;
+        response.Options = options;
         SendStatus status = _core.GetEngine(index).Respond(in request, ref response);
-        if (status == SendStatus.Admitted)
+        if (status != SendStatus.Admitted)
         {
-            _core.MarkChannelDirty(index);
+            return SendResult.Rejected(status);
         }
 
-        return new SendResult(status, status == SendStatus.Admitted ? response.Token : default);
+        _core.MarkChannelDirty(index);
+        SendToken token = response.Token;
+        PostAdmit(index, channel, in options);
+        return new SendResult(SendStatus.Admitted, token);
     }
 
     /// <summary>Announces that <paramref name="key"/> will not be used again in this epoch (KeyRetired; routed to the channel's engine).</summary>
@@ -434,12 +581,57 @@ public sealed unsafe partial class QuiclyPeer
 
         _core.MarkChannelDirty(index);
         SendToken token = request.Token;
-        if (options.Mode == SendMode.Immediate)
+        PostAdmit(index, channel, in options);
+        return new SendResult(SendStatus.Admitted, token);
+    }
+
+    /// <summary>
+    /// Applies post-admission scheduling for channel <paramref name="channelIndex"/>: flushes immediately on
+    /// <see cref="SendMode.Immediate"/> or when <see cref="ChannelDefinition.AutoFlushOnFull"/> threshold is reached,
+    /// otherwise arms the channel's bounded flush window when configured on the send or channel.
+    /// </summary>
+    private void PostAdmit(int channelIndex, ChannelDefinition channel, in SendOptions options)
+    {
+        if (options.Mode == SendMode.Immediate || _core.GetEngine(channelIndex).ShouldAutoFlush(channelIndex))
         {
-            FlushImmediate();
+            FlushImmediate(channelIndex);
+            return;
         }
 
-        return new SendResult(SendStatus.Admitted, token);
+        long window = options.MaxDelayMicros > 0
+            ? options.MaxDelayMicros
+            : channel.FlushWindowMicros > 0
+                ? channel.FlushWindowMicros
+                : options.Mode == SendMode.Windowed
+                    ? _core.FlushIntervalMicros
+                    : 0;
+        if (window > 0)
+        {
+            ArmChannelWindow(channelIndex, window);
+        }
+    }
+
+    /// <summary>
+    /// Arms or tightens the bounded flush deadline of <paramref name="channelIndex"/> and updates the peer's published
+    /// flush deadline so hosts wake in time to transmit the batch.
+    /// </summary>
+    private void ArmChannelWindow(int channelIndex, long windowMicros)
+    {
+        long due = _clock.NowMicros + windowMicros;
+        if (due < _channelFlushDeadlines[channelIndex])
+        {
+            _channelFlushDeadlines[channelIndex] = due;
+        }
+
+        _hasChannelWindows = true;
+        if (due < _engineDeadline)
+        {
+            _engineDeadline = due;
+            if (due < _nextDeadlineMicros)
+            {
+                _nextDeadlineMicros = due;
+            }
+        }
     }
 
     // ------------------------------------------------------------------ SendAsync waiters (game thread)
@@ -684,8 +876,10 @@ public sealed unsafe partial class QuiclyPeer
         item.Key = channel.Keyed ? header.Key : 0;
         item.Context = options.Context;
         item.ExpiryMicros = options.ExpiryMicros;
+        item.MaxDelayMicros = options.MaxDelayMicros > 0 ? (int)Math.Min(options.MaxDelayMicros, int.MaxValue) : 0;
         item.Channel = header.Channel;
         item.Mode = options.Mode;
+        item.Flags = PackForeignFlags(in options, isResponse: false);
         if (!_front!.TryEnqueue(in item))
         {
             if (rented)
@@ -710,6 +904,94 @@ public sealed unsafe partial class QuiclyPeer
         return new SendResult(SendStatus.Admitted, default);
     }
 
+    private SendResult SubmitForeignResponse(in ReceiveHeader request, ReadOnlySpan<byte> payload, in SendOptions options)
+    {
+        int index = _core.ChannelIndexOf(request.Channel);
+        if (index < 0)
+        {
+            return SendResult.Rejected(SendStatus.InvalidChannel);
+        }
+
+        if (_state != PeerState.Connected)
+        {
+            return SendResult.Rejected(SendStatus.NotConnected);
+        }
+
+        ChannelDefinition channel = _core.GetChannel(index);
+        uint id = request.RequestId;
+        if (!channel.RequestResponse || id == 0 || (id & 1) == 0 || id == uint.MaxValue || options.Track)
+        {
+            return SendResult.Rejected(SendStatus.NotSupported);
+        }
+
+        int length = payload.Length;
+        if (length > _core.EffectiveMaxMessageSize(channel))
+        {
+            return SendResult.Rejected(SendStatus.TooLarge);
+        }
+
+        BufferLease lease = BufferLease.Empty;
+        if (length > 0)
+        {
+            if (!_core.TryRentSend(length, out lease))
+            {
+                return SendResult.Rejected(SendStatus.OutOfBuffers);
+            }
+
+            payload.CopyTo(_core.GetSpan(in lease));
+        }
+
+        ForeignSend item = default;
+        item.Lease = lease;
+        item.Length = length;
+        item.Key = channel.Keyed ? request.Key : 0;
+        item.Context = options.Context;
+        item.ExpiryMicros = options.ExpiryMicros;
+        item.RequestId = id;
+        item.MaxDelayMicros = options.MaxDelayMicros > 0 ? (int)Math.Min(options.MaxDelayMicros, int.MaxValue) : 0;
+        item.Channel = request.Channel;
+        item.Mode = options.Mode;
+        item.Flags = PackForeignFlags(in options, isResponse: true);
+        if (!_front!.TryEnqueue(in item))
+        {
+            if (!lease.IsEmpty)
+            {
+                _core.ReturnSend(in lease);
+            }
+
+            return SendResult.Rejected(SendStatus.QueueFull);
+        }
+
+        Interlocked.Increment(ref _core.Counters.ThreadSafeSends);
+        NoteWork();
+        return new SendResult(SendStatus.Admitted, default);
+    }
+
+    private static byte PackForeignFlags(in SendOptions options, bool isResponse)
+    {
+        byte flags = 0;
+        if (options.ExpiryFromSend)
+        {
+            flags |= ForeignFlagExpiryFromSend;
+        }
+
+        if (options.DropWhenBlocked is { } drop)
+        {
+            flags |= ForeignFlagDropWhenBlockedSet;
+            if (drop)
+            {
+                flags |= ForeignFlagDropWhenBlockedValue;
+            }
+        }
+
+        if (isResponse)
+        {
+            flags |= ForeignFlagIsResponse;
+        }
+
+        return flags;
+    }
+
     private ValueTask<SendResult> SendAsyncForeign(SendHeader header, ReadOnlyMemory<byte> payload, SendOptions options, CancellationToken cancellationToken)
     {
         SendResult result = SendCopy(in header, payload.Span, options);
@@ -723,9 +1005,11 @@ public sealed unsafe partial class QuiclyPeer
     /// (<see cref="SendStatus.QueueFull"/>, <see cref="SendStatus.OutOfBuffers"/>) stays first and is retried at the next
     /// call; one refused for good is dropped (its lease goes back to the pool) and counted.
     /// </summary>
-    /// <returns><see langword="true"/> when an admitted request was an <see cref="SendMode.Immediate"/> send.</returns>
-    private bool DrainForeignSends()
+    /// <param name="triggerChannelIndex">Dense channel index when exactly one channel triggered immediate flush; -1 otherwise.</param>
+    /// <returns><see langword="true"/> when an admitted request requested an <see cref="SendMode.Immediate"/> flush or triggered <see cref="ChannelDefinition.AutoFlushOnFull"/>.</returns>
+    private bool DrainForeignSends(out int triggerChannelIndex)
     {
+        triggerChannelIndex = -1;
         MpscRing<ForeignSend>? front = _front;
         if (front is null || (!_hasHeldForeign && front.IsEmpty))
         {
@@ -733,6 +1017,7 @@ public sealed unsafe partial class QuiclyPeer
         }
 
         bool immediate = false;
+        int immediateChannels = 0;
         while (true)
         {
             ForeignSend item;
@@ -746,10 +1031,24 @@ public sealed unsafe partial class QuiclyPeer
                 break;
             }
 
-            SendStatus status = AdmitForeign(in item);
+            SendStatus status = AdmitForeign(in item, out int channelIndex, out bool shouldFlushNow);
             if (status == SendStatus.Admitted)
             {
-                immediate |= item.Mode == SendMode.Immediate;
+                if (shouldFlushNow)
+                {
+                    immediate = true;
+                    if (immediateChannels == 0)
+                    {
+                        triggerChannelIndex = channelIndex;
+                        immediateChannels = 1;
+                    }
+                    else if (triggerChannelIndex != channelIndex)
+                    {
+                        triggerChannelIndex = -1;
+                        immediateChannels = 2;
+                    }
+                }
+
                 continue;
             }
 
@@ -767,8 +1066,10 @@ public sealed unsafe partial class QuiclyPeer
         return immediate;
     }
 
-    private SendStatus AdmitForeign(in ForeignSend item)
+    private SendStatus AdmitForeign(in ForeignSend item, out int channelIndex, out bool shouldFlushNow)
     {
+        channelIndex = -1;
+        shouldFlushNow = false;
         if (_state != PeerState.Connected)
         {
             return SendStatus.NotConnected;
@@ -780,11 +1081,23 @@ public sealed unsafe partial class QuiclyPeer
             return SendStatus.QueueFull;
         }
 
+        ChannelDefinition channel = _core.GetChannel(index);
+        SendOptions options = new()
+        {
+            Mode = item.Mode,
+            Context = item.Context,
+            ExpiryMicros = item.ExpiryMicros,
+            MaxDelayMicros = item.MaxDelayMicros,
+            ExpiryFromSend = (item.Flags & ForeignFlagExpiryFromSend) != 0,
+            DropWhenBlocked = (item.Flags & ForeignFlagDropWhenBlockedSet) != 0
+                ? (item.Flags & ForeignFlagDropWhenBlockedValue) != 0
+                : null,
+        };
         SendRequest request = default;
-        request.Channel = _core.GetChannel(index);
+        request.Channel = channel;
         request.ChannelIndex = index;
         request.Key = item.Key;
-        request.Options = new SendOptions { Mode = item.Mode, Context = item.Context, ExpiryMicros = item.ExpiryMicros };
+        request.Options = options;
         if (item.Lease.IsEmpty)
         {
             request.Kind = SendPayloadKind.Copy;
@@ -796,10 +1109,44 @@ public sealed unsafe partial class QuiclyPeer
             request.Length = item.Length;
         }
 
-        SendStatus status = _core.GetEngine(index).Admit(ref request);
+        SendStatus status;
+        if ((item.Flags & ForeignFlagIsResponse) != 0)
+        {
+            ReceiveHeader reqHeader = new()
+            {
+                Channel = item.Channel,
+                Key = item.Key,
+                RequestId = item.RequestId,
+            };
+            status = _core.GetEngine(index).Respond(in reqHeader, ref request);
+        }
+        else
+        {
+            status = _core.GetEngine(index).Admit(ref request);
+        }
+
         if (status == SendStatus.Admitted)
         {
             _core.MarkChannelDirty(index);
+            channelIndex = index;
+            if (options.Mode == SendMode.Immediate || _core.GetEngine(index).ShouldAutoFlush(index))
+            {
+                shouldFlushNow = true;
+            }
+            else
+            {
+                long window = options.MaxDelayMicros > 0
+                    ? options.MaxDelayMicros
+                    : channel.FlushWindowMicros > 0
+                        ? channel.FlushWindowMicros
+                        : options.Mode == SendMode.Windowed
+                            ? _core.FlushIntervalMicros
+                            : 0;
+                if (window > 0)
+                {
+                    ArmChannelWindow(index, window);
+                }
+            }
         }
 
         return status;
@@ -841,8 +1188,11 @@ public sealed unsafe partial class QuiclyPeer
         public ulong Context;
         public long ExpiryMicros;
         public int Length;
+        public uint RequestId;
+        public int MaxDelayMicros;
         public ushort Channel;
         public SendMode Mode;
+        public byte Flags;
     }
 
     /// <summary>A SendAsync waiting for admission (game thread; allocated only when a send must wait).</summary>

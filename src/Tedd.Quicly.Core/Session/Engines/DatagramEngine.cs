@@ -49,6 +49,10 @@ internal abstract unsafe partial class DatagramEngine : ChannelEngine
     private int[] _localOf = [];
     private long[] _expiryMicros = [];
     private DatagramHints[] _hints = [];
+    private long[] _queueWireBytes = [];
+    private IKeyTable?[] _sendKeys = [];
+    private NativeArray<int>?[] _queuedSlotByKey = [];
+    private NativeArray<int>? _queuePrev;
     private NativeArray<ChannelSendState> _send = null!;
     private NativeArray<ChannelRecvState> _recv = null!;
     private ReceiveKeyTracker?[] _keys = [];
@@ -66,10 +70,14 @@ internal abstract unsafe partial class DatagramEngine : ChannelEngine
         Array.Fill(_localOf, -1);
         _expiryMicros = new long[count];
         _hints = new DatagramHints[count];
+        _queueWireBytes = new long[count];
+        _sendKeys = new IKeyTable?[count];
+        _queuedSlotByKey = new NativeArray<int>?[count];
         _keys = new ReceiveKeyTracker?[count];
         _mailboxes = new ReceiveMailbox?[count];
         _send = new NativeArray<ChannelSendState>(Math.Max(count, 1));
         _recv = new NativeArray<ChannelRecvState>(Math.Max(count, 1));
+        bool anySendCoalesce = false;
         for (int local = 0; local < count; local++)
         {
             ChannelDefinition channel = _channels[local];
@@ -79,10 +87,30 @@ internal abstract unsafe partial class DatagramEngine : ChannelEngine
             send.QueueHead = -1;
             send.QueueTail = -1;
             _expiryMicros[local] = channel.ResolveExpiryMicros(core.FlushIntervalMicros);
+            bool dropWhenBlocked = channel.DropWhenBlocked ?? core.DropWhenBlockedDefault;
             // DirectCompletion: OnSendCompleted finishes an unfragmented message with CompleteEntry(MapCompletion) and nothing
             // else unless the completion is local (FlushChannel clears the hint for fragments, which fold into their owner).
-            _hints[local] = (channel.Priority >= DatagramPacker.PriorityThreshold ? DatagramHints.Unreliable | DatagramHints.Priority : DatagramHints.Unreliable)
-                | DatagramHints.DirectCompletion;
+            DatagramHints hints = DatagramHints.DirectCompletion;
+            if (dropWhenBlocked)
+            {
+                hints |= DatagramHints.Unreliable;
+            }
+
+            if (channel.Priority >= DatagramPacker.PriorityThreshold)
+            {
+                hints |= DatagramHints.Priority;
+            }
+
+            _hints[local] = hints;
+            if (channel.CoalesceOnSend)
+            {
+                _sendKeys[local] = PeerCore.CreateKeyTable(channel);
+                NativeArray<int> map = new(channel.MaxKeys);
+                map.AsSpan().Fill(-1);
+                _queuedSlotByKey[local] = map;
+                anySendCoalesce = true;
+            }
+
             if (TracksKeys(channel))
             {
                 _keys[local] = new ReceiveKeyTracker(channel);
@@ -92,6 +120,12 @@ internal abstract unsafe partial class DatagramEngine : ChannelEngine
             {
                 _mailboxes[local] = core.CreateMailbox(dense, channel.MaxKeys);
             }
+        }
+
+        if (anySendCoalesce)
+        {
+            _queuePrev = new NativeArray<int>(core.Entries.Capacity);
+            _queuePrev.AsSpan().Fill(-1);
         }
 
         InitializeFragmentation(core, channelsOfMode);
@@ -157,6 +191,28 @@ internal abstract unsafe partial class DatagramEngine : ChannelEngine
     }
 
     /// <inheritdoc/>
+    public override bool ShouldAutoFlush(int channelIndex)
+    {
+        int local = _localOf[channelIndex];
+        ChannelDefinition channel = _channels[local];
+        if (!channel.AutoFlushOnFull || !_core.DatagramsEnabled)
+        {
+            return false;
+        }
+
+        int maxPayload = _core.MaxDatagramPayload;
+        if (maxPayload <= 0)
+        {
+            return false;
+        }
+
+        int threshold = channel.AutoFlushBytes > 0 ? Math.Min(channel.AutoFlushBytes, maxPayload) : maxPayload;
+        int count = _send[local].QueueCount;
+        long overhead = count > 1 ? 2 + (2L * count) : 0;
+        return _queueWireBytes[local] + overhead >= threshold;
+    }
+
+    /// <inheritdoc/>
     public override void AddStatistics(int channelIndex, ref ChannelStatistics statistics)
     {
         ref ChannelSendState send = ref _send[_localOf[channelIndex]];
@@ -187,13 +243,79 @@ internal abstract unsafe partial class DatagramEngine : ChannelEngine
         }
 
         ref ChannelSendState send = ref _send[local];
-        if (channel.QueueLimitBytes > 0 && send.QueueBytes + length > channel.QueueLimitBytes)
+        IKeyTable? sendKeys = _sendKeys[local];
+        int existingSlot = -1;
+        long replacedBytes = 0;
+        if (sendKeys is not null && sendKeys.TryGetSlot(request.Key, out int existingKeySlot))
+        {
+            existingSlot = _queuedSlotByKey[local]![existingKeySlot];
+            if (existingSlot >= 0)
+            {
+                replacedBytes = _core.Entries[existingSlot].Aux0;
+            }
+        }
+
+        if (channel.QueueLimitBytes > 0 && send.QueueBytes - replacedBytes + length > channel.QueueLimitBytes)
         {
             counters.QueueFull++;
             return SendStatus.QueueFull;
         }
 
-        if (!_core.TryAllocateEntry(channel.Id, SendEntryFlags.None, out int slot))
+        if (sendKeys is not null && existingSlot < 0 && sendKeys.Count >= sendKeys.MaxKeys)
+        {
+            counters.KeyTableFull++;
+            return SendStatus.KeyTableFull;
+        }
+
+        int slot;
+        bool allocated = _core.TryAllocateEntry(channel.Id, SendEntryFlags.None, out slot);
+        if (!allocated && existingSlot >= 0 && !IsFragmentOwner(existingSlot)
+            && (_core.Entries[existingSlot].Flags & SendEntryFlags.Tracked) == 0)
+        {
+            // Table is full solely because queued coalescable keys hold the entries: prepare first so a failure leaves
+            // the existing entry intact, then free the untracked existing entry to reuse its slot.
+            PreparedPayload fallbackPayload = default;
+            if (!EnginePayload.TryPrepare(_core, ref request, channel, length, ref fallbackPayload))
+            {
+                return SendStatus.OutOfBuffers;
+            }
+
+            MessageHeader checkHeader = default;
+            checkHeader.Key = request.Key;
+            checkHeader.FragCount = 1;
+            checkHeader.RawLength = fallbackPayload.RawLength;
+            int checkHeaderLen = DatagramFraming.GetHeaderLength(channel, in checkHeader);
+            if (_core.DatagramsEnabled && checkHeaderLen + fallbackPayload.Length > _core.MaxDatagramPayload)
+            {
+                EnginePayload.Release(_core, in fallbackPayload);
+                counters.TooLarge++;
+                return SendStatus.TooLarge;
+            }
+
+            SupersedeQueued(local, ref send, existingSlot, ref counters);
+            existingSlot = -1;
+            bool reallocated = _core.TryAllocateEntry(channel.Id, SendEntryFlags.None, out slot);
+            if (!reallocated)
+            {
+                EnginePayload.Release(_core, in fallbackPayload);
+                counters.QueueFull++;
+                return SendStatus.QueueFull;
+            }
+
+            NoteOrdinaryEntry(slot);
+            if (request.Options.Track && !_core.TryTrack(slot, request.Options.Context, out request.Token))
+            {
+                EnginePayload.Release(_core, in fallbackPayload);
+                _core.DiscardEntry(slot);
+                counters.QueueFull++;
+                return SendStatus.QueueFull;
+            }
+
+            CommitAdmitted(local, slot, ref send, ref request, channel, length, in checkHeader, in fallbackPayload, -1, ref counters);
+            return SendStatus.Admitted;
+        }
+
+        if (!allocated)
         {
             counters.QueueFull++;
             return SendStatus.QueueFull;
@@ -219,7 +341,7 @@ internal abstract unsafe partial class DatagramEngine : ChannelEngine
             {
                 // The payload is prepared once for both shapes (docs/design/session-layer.md §7.8): the fragments point into
                 // these very bytes, so the LZ4 pass, the send lease and the pin of a borrowed array are not repeated.
-                return AdmitFragmented(ref request, length, ref payload);
+                return AdmitFragmented(ref request, length, ref payload, existingSlot);
             }
 
             EnginePayload.Release(_core, in payload);
@@ -235,7 +357,28 @@ internal abstract unsafe partial class DatagramEngine : ChannelEngine
             return SendStatus.QueueFull;
         }
 
-        // Commit: nothing below fails.
+        CommitAdmitted(local, slot, ref send, ref request, channel, length, in header, in payload, existingSlot, ref counters);
+        return SendStatus.Admitted;
+    }
+
+    private void CommitAdmitted(
+        int local,
+        int slot,
+        ref ChannelSendState send,
+        ref SendRequest request,
+        ChannelDefinition channel,
+        int length,
+        in MessageHeader templateHeader,
+        in PreparedPayload payload,
+        int existingSlot,
+        ref ChannelSendCounters counters)
+    {
+        if (existingSlot >= 0)
+        {
+            SupersedeQueued(local, ref send, existingSlot, ref counters);
+        }
+
+        MessageHeader header = templateHeader;
         if (channel.HasSequence)
         {
             header.Sequence = send.NextSequence;
@@ -243,7 +386,8 @@ internal abstract unsafe partial class DatagramEngine : ChannelEngine
         }
 
         SendEntryTable entries = _core.Entries;
-        entries.SetHeaderLength(slot, DatagramFraming.WriteHeader(entries.GetHeaderBlock(slot), channel, in header));
+        int writtenHeader = DatagramFraming.WriteHeader(entries.GetHeaderBlock(slot), channel, in header);
+        entries.SetHeaderLength(slot, writtenHeader);
         EnginePayload.Commit(_core, slot, ref request, in payload);
         _core.StampAdmission(slot);
         entries.Sequences[slot] = header.Sequence;
@@ -251,9 +395,16 @@ internal abstract unsafe partial class DatagramEngine : ChannelEngine
         long expiry = request.Options.ExpiryMicros > 0 ? request.Options.ExpiryMicros : _expiryMicros[local];
         if (expiry > 0)
         {
-            // Counted from the first scheduler pass after this admission, which resolves it (PeerCore.StampExpiry): no
-            // clock is read here (ADR 0008 invariant 9), and a stale pass stamp can never pre-age the message.
-            _core.StampExpiry(slot, expiry);
+            if (channel.ExpiryFromSend || request.Options.ExpiryFromSend)
+            {
+                _core.StampExpiryAbsolute(slot, _core.Clock.NowMicros + expiry);
+            }
+            else
+            {
+                // Counted from the first scheduler pass after this admission, which resolves it (PeerCore.StampExpiry): no
+                // clock is read here (ADR 0008 invariant 9), and a stale pass stamp can never pre-age the message.
+                _core.StampExpiry(slot, expiry);
+            }
         }
 
         ref SendEntry entry = ref entries[slot];
@@ -264,8 +415,22 @@ internal abstract unsafe partial class DatagramEngine : ChannelEngine
             entry.Flags |= SendEntryFlags.Immediate;
         }
 
+        if (request.Options.DropWhenBlocked is { } dropOverride)
+        {
+            entry.InternalFlags |= SendEntry.InternalDropWhenBlockedSet;
+            if (dropOverride)
+            {
+                entry.InternalFlags |= SendEntry.InternalDropWhenBlockedValue;
+            }
+        }
+
         NativeArray<int> links = entries.Next;
         links[slot] = -1;
+        if (_queuePrev is not null)
+        {
+            _queuePrev[slot] = send.QueueTail;
+        }
+
         if (send.QueueTail < 0)
         {
             send.QueueHead = slot;
@@ -278,7 +443,83 @@ internal abstract unsafe partial class DatagramEngine : ChannelEngine
         send.QueueTail = slot;
         send.QueueCount++;
         send.QueueBytes += length;
-        return SendStatus.Admitted;
+        _queueWireBytes[local] += writtenHeader + payload.Length;
+        if (_sendKeys[local] is { } sendKeys && sendKeys.TryGetOrAdd(header.Key, out int keySlot))
+        {
+            _queuedSlotByKey[local]![keySlot] = slot;
+        }
+    }
+
+    private void SupersedeQueued(int local, ref ChannelSendState send, int existingSlot, ref ChannelSendCounters counters)
+    {
+        if (IsFragmentOwner(existingSlot))
+        {
+            SupersedeFragmented(local, ref send, existingSlot, ref counters);
+            return;
+        }
+
+        SendEntryTable entries = _core.Entries;
+        ref SendEntry entry = ref entries[existingSlot];
+        UnlinkQueuedEntry(local, ref send, existingSlot);
+        ClearSendKey(local, entries.Keys[existingSlot], existingSlot);
+        counters.Superseded++;
+        entry.Aux1 = Finished;
+        if ((entry.Flags & SendEntryFlags.Tracked) == 0)
+        {
+            // Untracked: no continuation can run, so immediately recycle slot and send lease to avoid exhausting tables
+            // when the same key is updated many times inside a flush window.
+            _core.CompleteEntry(existingSlot, DeliveryStatus.Superseded);
+        }
+        else
+        {
+            _core.ReleasePayload(existingSlot);
+            _core.QueueLocalCompletion(existingSlot, DeliveryStatus.Superseded);
+        }
+    }
+
+    private void UnlinkQueuedEntry(int local, ref ChannelSendState send, int slot)
+    {
+        SendEntryTable entries = _core.Entries;
+        NativeArray<int> links = entries.Next;
+        int after = links[slot];
+        int previous = _queuePrev![slot];
+        if (previous < 0)
+        {
+            send.QueueHead = after;
+        }
+        else
+        {
+            links[previous] = after;
+        }
+
+        if (after >= 0)
+        {
+            _queuePrev[after] = previous;
+        }
+        else
+        {
+            send.QueueTail = previous;
+        }
+
+        _queuePrev[slot] = -1;
+        ref SendEntry entry = ref entries[slot];
+        send.QueueCount--;
+        send.QueueBytes -= entry.Aux0;
+        _queueWireBytes[local] -= entry.HeaderLength + entry.Payload.Length;
+    }
+
+    private void ClearSendKey(int local, ulong key, int slot)
+    {
+        IKeyTable? sendKeys = _sendKeys[local];
+        if (sendKeys is not null && sendKeys.TryGetSlot(key, out int keySlot))
+        {
+            NativeArray<int> map = _queuedSlotByKey[local]!;
+            if (map[keySlot] == slot)
+            {
+                map[keySlot] = -1;
+                sendKeys.Remove(key, out _);
+            }
+        }
     }
 
     /// <inheritdoc/>
@@ -304,6 +545,7 @@ internal abstract unsafe partial class DatagramEngine : ChannelEngine
             // Read the link first: the packer reuses it for the container's member list.
             int next = links[slot];
             ref SendEntry entry = ref entries[slot];
+            long wireBytes = entry.HeaderLength + entry.Payload.Length;
             long deadline = deadlines[slot];
             if (deadline != 0 && now > deadline)
             {
@@ -315,6 +557,18 @@ internal abstract unsafe partial class DatagramEngine : ChannelEngine
             else
             {
                 DatagramHints hints = (entry.Flags & SendEntryFlags.Immediate) != 0 ? channelHints | DatagramHints.Priority : channelHints;
+                if ((entry.InternalFlags & SendEntry.InternalDropWhenBlockedSet) != 0)
+                {
+                    if ((entry.InternalFlags & SendEntry.InternalDropWhenBlockedValue) != 0)
+                    {
+                        hints |= DatagramHints.Unreliable;
+                    }
+                    else
+                    {
+                        hints &= ~DatagramHints.Unreliable;
+                    }
+                }
+
                 if (IsFragment(slot))
                 {
                     hints &= ~DatagramHints.DirectCompletion;
@@ -342,12 +596,29 @@ internal abstract unsafe partial class DatagramEngine : ChannelEngine
                 }
             }
 
+            if (_sendKeys[local] is not null)
+            {
+                int keyOwner = IsFragment(slot) ? _fragmentOwner[slot] : slot;
+                ClearSendKey(local, entries.Keys[keyOwner], keyOwner);
+            }
+
+            if (_queuePrev is not null)
+            {
+                _queuePrev[slot] = -1;
+                if (next >= 0)
+                {
+                    _queuePrev[next] = -1;
+                }
+            }
+
             send.QueueBytes -= entry.Aux0;
             send.QueueCount--;
+            _queueWireBytes[local] -= wireBytes;
             send.QueueHead = next;
             if (next < 0)
             {
                 send.QueueTail = -1;
+                _queueWireBytes[local] = 0;
             }
 
             slot = next;
@@ -431,7 +702,8 @@ internal abstract unsafe partial class DatagramEngine : ChannelEngine
             return false;
         }
 
-        ref ChannelSendState send = ref _send[_localOf[_core.ChannelIndexOf(entry.Channel)]];
+        int local = _localOf[_core.ChannelIndexOf(entry.Channel)];
+        ref ChannelSendState send = ref _send[local];
         NativeArray<int> links = entries.Next;
         int previous = -1;
         int slot = send.QueueHead;
@@ -456,13 +728,25 @@ internal abstract unsafe partial class DatagramEngine : ChannelEngine
             links[previous] = after;
         }
 
+        if (_queuePrev is not null)
+        {
+            if (after >= 0)
+            {
+                _queuePrev[after] = previous;
+            }
+
+            _queuePrev[entrySlot] = -1;
+        }
+
         if (send.QueueTail == entrySlot)
         {
             send.QueueTail = previous;
         }
 
+        ClearSendKey(local, entries.Keys[entrySlot], entrySlot);
         send.QueueCount--;
         send.QueueBytes -= entry.Aux0;
+        _queueWireBytes[local] -= entry.HeaderLength + entry.Payload.Length;
         entry.Aux1 = Finished;
         _core.QueueLocalCompletion(entrySlot, DeliveryStatus.Canceled);
         return true;
@@ -481,6 +765,8 @@ internal abstract unsafe partial class DatagramEngine : ChannelEngine
             send.QueueTail = -1;
             send.QueueCount = 0;
             send.QueueBytes = 0;
+            _queueWireBytes[local] = 0;
+            ClearAllSendKeys(local);
             while (slot >= 0)
             {
                 int next = links[slot];
@@ -547,6 +833,13 @@ internal abstract unsafe partial class DatagramEngine : ChannelEngine
             send.QueueCount = 0;
             send.QueueBytes = 0;
             send.NextSequence = 0;
+            _queueWireBytes[local] = 0;
+            ClearAllSendKeys(local);
+        }
+
+        if (_queuePrev is not null)
+        {
+            _queuePrev.AsSpan().Fill(-1);
         }
 
         Volatile.Write(ref _resetReceive, 0);
@@ -576,6 +869,29 @@ internal abstract unsafe partial class DatagramEngine : ChannelEngine
         if (!Accept(local, in header, out int keySlot, nowMicros, ref counters))
         {
             return;
+        }
+
+        if (!header.Compressed && _core.TryGetTransportHandler(dense, out TransportMessageHandler? direct))
+        {
+            ReceiveHeader directHeader = new()
+            {
+                Channel = header.Channel,
+                Key = header.Key,
+                Sequence = header.Sequence,
+                Length = payload.Length,
+                RawLength = 0,
+                ReceivedMicros = nowMicros,
+                SenderTick = _core.CurrentSenderTick,
+                Epoch = _core.Epoch,
+                PeerIndex = _core.Peer.Index,
+                Flags = ReceiveFlags.None,
+            };
+            if (direct!(_core.Peer, in directHeader, payload))
+            {
+                counters.Received++;
+                counters.Bytes += payload.Length;
+                return;
+            }
         }
 
         BufferLease lease = BufferLease.Empty;
@@ -650,9 +966,29 @@ internal abstract unsafe partial class DatagramEngine : ChannelEngine
         DisposeFragmentation();
         _send?.Dispose();
         _recv?.Dispose();
+        _queuePrev?.Dispose();
+        foreach (IKeyTable? sendKeys in _sendKeys)
+        {
+            (sendKeys as IDisposable)?.Dispose();
+        }
+
+        foreach (NativeArray<int>? map in _queuedSlotByKey)
+        {
+            map?.Dispose();
+        }
+
         foreach (ReceiveKeyTracker? keys in _keys)
         {
             keys?.Dispose();
+        }
+    }
+
+    private void ClearAllSendKeys(int local)
+    {
+        _sendKeys[local]?.Clear();
+        if (_queuedSlotByKey[local] is { } map)
+        {
+            map.AsSpan().Fill(-1);
         }
     }
 

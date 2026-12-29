@@ -110,6 +110,7 @@ public sealed class MsQuicTransportListener : ITransportListener, IMsQuicListene
     private int _disposed;
     private int _liveTransports;
     private int _openConfigurations;
+    private int _listenerOpen;
     private int _registrationClosed;
     private long _preHandshakeRejected;
     private long _acceptRefused;
@@ -195,6 +196,7 @@ public sealed class MsQuicTransportListener : ITransportListener, IMsQuicListene
             _preHandshake = preHandshake;
             _accept = accept;
             var listener = new MsQuicListener(_registration, this);
+            Volatile.Write(ref _listenerOpen, 1);
             try
             {
                 _accepting = true;
@@ -205,6 +207,7 @@ public sealed class MsQuicTransportListener : ITransportListener, IMsQuicListene
             {
                 _accepting = false;
                 listener.Close();
+                Volatile.Write(ref _listenerOpen, 0);
                 throw;
             }
             _listener = listener;
@@ -246,18 +249,32 @@ public sealed class MsQuicTransportListener : ITransportListener, IMsQuicListene
     public void Dispose()
     {
         MsQuicListener? listener;
+        ConfigurationEntry[] current;
         lock (_gate)
         {
             if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
             _accepting = false;
             listener = _listener;
-            foreach (ConfigurationEntry entry in Volatile.Read(ref _current)) entry.Release();
+            current = Volatile.Read(ref _current);
         }
+        foreach (ConfigurationEntry entry in current) entry.Release();
         if (listener is not null)
         {
-            if (MsQuicCallbackScope.IsInsideCallback) ThreadPool.UnsafeQueueUserWorkItem(static l => l.Close(), listener, preferLocal: false);
-            else listener.Close();
+            if (MsQuicCallbackScope.IsInsideCallback)
+            {
+                ThreadPool.UnsafeQueueUserWorkItem(static state => state.Self.CloseListenerAndRegistration(state.Listener), (Self: this, Listener: listener), preferLocal: false);
+                return;
+            }
+            CloseListenerAndRegistration(listener);
+            return;
         }
+        TryCloseRegistration();
+    }
+
+    private void CloseListenerAndRegistration(MsQuicListener listener)
+    {
+        listener.Close();
+        Volatile.Write(ref _listenerOpen, 0);
         TryCloseRegistration();
     }
 
@@ -436,7 +453,7 @@ public sealed class MsQuicTransportListener : ITransportListener, IMsQuicListene
     private void TryCloseRegistration()
     {
         if (!_ownsRegistration || Volatile.Read(ref _disposed) == 0) return;
-        if (Volatile.Read(ref _liveTransports) != 0 || Volatile.Read(ref _openConfigurations) != 0) return;
+        if (Volatile.Read(ref _listenerOpen) != 0 || Volatile.Read(ref _liveTransports) != 0 || Volatile.Read(ref _openConfigurations) != 0) return;
         if (Interlocked.Exchange(ref _registrationClosed, 1) != 0) return;
         if (MsQuicCallbackScope.IsInsideCallback) ThreadPool.UnsafeQueueUserWorkItem(static r => r.Close(), _registration, preferLocal: false);
         else _registration.Close();

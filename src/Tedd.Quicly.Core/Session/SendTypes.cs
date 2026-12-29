@@ -10,17 +10,24 @@ public readonly record struct SendHeader(ushort Channel, ulong Key = 0);
 /// <summary>When an admitted message becomes eligible for transmission (PROTOCOL.md §4.5).</summary>
 public enum SendMode : byte
 {
-    /// <summary>Transmitted by the next <see cref="QuiclyPeer.Flush"/> (or when a container or group fills).</summary>
+    /// <summary>Transmitted by the next <see cref="QuiclyPeer.Flush"/> (or when the channel's flush window or full threshold fires).</summary>
     Buffered = 0,
 
-    /// <summary>Eligible now, together with whatever is already buffered for the peer; bypasses only the batching delay.</summary>
+    /// <summary>Eligible now, together with whatever is already eligible for the peer; bypasses the batching delay.</summary>
     Immediate = 1,
+
+    /// <summary>
+    /// Cached for batching/coalescing and guaranteed to become eligible for transmission within a bounded time window
+    /// (<see cref="SendOptions.MaxDelayMicros"/>, falling back to <see cref="Channels.ChannelDefinition.FlushWindowMicros"/>
+    /// or <see cref="PeerOptions.FlushInterval"/>). Arms <see cref="QuiclyPeer.NextFlushDeadlineMicros"/> automatically.
+    /// </summary>
+    Windowed = 2,
 }
 
 /// <summary>Per-send options. The default value is a buffered, untracked send with the channel's own expiry.</summary>
 public readonly struct SendOptions
 {
-    /// <summary>Buffered (default) or immediate.</summary>
+    /// <summary>Buffered (default), immediate, or time-windowed.</summary>
     public SendMode Mode { get; init; }
 
     /// <summary>Allocate a <see cref="SendToken"/> so completion stages can be awaited (<see cref="QuiclyPeer.WaitAsync"/>).</summary>
@@ -30,25 +37,57 @@ public readonly struct SendOptions
     public ulong Context { get; init; }
 
     /// <summary>
-    /// Expiry in microseconds; 0 = the channel's default (PROTOCOL.md §4.5). It is the longest the scheduler may hold the
-    /// message back, <em>not</em> its age since this send call: the clock starts at the first scheduler pass after the
-    /// send (the next <see cref="QuiclyPeer.Flush"/>, or the pass of an <see cref="SendMode.Immediate"/> send), that pass
-    /// never expires the message, and a later pass drops it (<see cref="DeliveryStatus.Expired"/>) when more than this has
-    /// elapsed since the first.
+    /// Expiry in microseconds; 0 = the channel's default (PROTOCOL.md §4.5). Unless <see cref="ExpiryFromSend"/> (or
+    /// <see cref="Channels.ChannelDefinition.ExpiryFromSend"/>) is <see langword="true"/>, this is the longest the scheduler
+    /// may hold the message back from its first scheduler pass; when <see cref="ExpiryFromSend"/> is <see langword="true"/>,
+    /// it counts from this send call.
     /// </summary>
-    /// <remarks>
-    /// A message that goes out in its first pass is therefore never expired, however long the host took between the send
-    /// and the Flush. Time before that first pass is not counted; to bound a message's age from the send call, track it and
-    /// <see cref="QuiclyPeer.TryCancel"/> it. (Earlier builds counted from the send, against the clock of the peer's last
-    /// Poll or Flush, and dropped messages that had never waited.)
-    /// </remarks>
     public long ExpiryMicros { get; init; }
+
+    /// <summary>
+    /// Maximum batching delay in microseconds from this send call before the channel must be flushed (0 = use the channel's
+    /// <see cref="Channels.ChannelDefinition.FlushWindowMicros"/>, or <see cref="PeerOptions.FlushInterval"/> when
+    /// <see cref="Mode"/> is <see cref="SendMode.Windowed"/>). Setting a positive value arms or tightens
+    /// <see cref="QuiclyPeer.NextFlushDeadlineMicros"/>.
+    /// </summary>
+    public long MaxDelayMicros { get; init; }
+
+    /// <summary>
+    /// When <see langword="true"/>, <see cref="ExpiryMicros"/> (or the channel default expiry) is counted from the moment
+    /// this send is admitted rather than from the first scheduler pass after admission.
+    /// </summary>
+    public bool ExpiryFromSend { get; init; }
+
+    /// <summary>
+    /// Optional per-send override of <see cref="PeerOptions.DropWhenBlocked"/> and
+    /// <see cref="Channels.ChannelDefinition.DropWhenBlocked"/> for unreliable datagrams (<see langword="null"/> inherits).
+    /// </summary>
+    public bool? DropWhenBlocked { get; init; }
 
     /// <summary>Options for an immediate, untracked send.</summary>
     public static SendOptions Immediate => new() { Mode = SendMode.Immediate };
 
+    /// <summary>Options for an immediate, tracked send.</summary>
+    public static SendOptions ImmediateTracked => new() { Mode = SendMode.Immediate, Track = true };
+
     /// <summary>Options for a buffered, tracked send.</summary>
     public static SendOptions Tracked => new() { Track = true };
+
+    /// <summary>Options for a time-windowed send that must be transmitted within <paramref name="maxDelayMicros"/> microseconds.</summary>
+    /// <param name="maxDelayMicros">Maximum batching delay in microseconds (must be ≥ 0).</param>
+    public static SendOptions Windowed(long maxDelayMicros)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegative(maxDelayMicros);
+        return new SendOptions { Mode = SendMode.Windowed, MaxDelayMicros = maxDelayMicros };
+    }
+
+    /// <summary>Options for a time-windowed send that must be transmitted within <paramref name="maxDelay"/>.</summary>
+    /// <param name="maxDelay">Maximum batching delay (must not be negative).</param>
+    public static SendOptions Windowed(TimeSpan maxDelay)
+    {
+        ArgumentOutOfRangeException.ThrowIfLessThan(maxDelay, TimeSpan.Zero);
+        return new SendOptions { Mode = SendMode.Windowed, MaxDelayMicros = PeerOptions.ToMicros(maxDelay) };
+    }
 }
 
 /// <summary>Outcome of a send call.</summary>

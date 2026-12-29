@@ -94,6 +94,7 @@ internal sealed unsafe partial class ReliableOrderedEngine : ChannelEngine
     private int _carrierReserve;
     private long _maxReceiveMessage;
     private int _maxSegments;
+    private bool[] _needsFlushAfterStart = [];
 
     /// <summary>Where the channel's send stream is in its lifecycle (game thread).</summary>
     internal enum StreamPhase : byte
@@ -143,6 +144,7 @@ internal sealed unsafe partial class ReliableOrderedEngine : ChannelEngine
         _recv = new NativeArray<OrderedRecvState>(Math.Max(count, 1));
         _txStreams = new TransportStreamId[count];
         _txSerials = new uint[count];
+        _needsFlushAfterStart = new bool[count];
         // At most three notices per stream and two live streams per channel between drains.
         _notices = new SpscRing<StreamNotice>((16 * count) + 16);
         for (int local = 0; local < count; local++)
@@ -164,6 +166,58 @@ internal sealed unsafe partial class ReliableOrderedEngine : ChannelEngine
         _maxReceiveMessage = Math.Min(core.ReceiveBudgetBytes, core.Allocator.MaxBlockSize);
         _maxSegments = Math.Min(MaxSegmentsPerSend, core.Segments.Capacity);
         AcceptsWholeMessages = true;
+    }
+
+    /// <inheritdoc/>
+    public override bool HasPassWork
+    {
+        get
+        {
+            if (!_notices.IsEmpty)
+            {
+                return true;
+            }
+
+            int credit = _core.StreamCreditGeneration;
+            for (int local = 0; local < _channels.Length; local++)
+            {
+                ref OrderedSendState send = ref _send[local];
+                if (_needsFlushAfterStart[local] && send.QueueHead >= 0)
+                {
+                    return true;
+                }
+
+                if (send.Phase == StreamPhase.Blocked && send.QueueHead >= 0 && send.CreditGeneration != credit)
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+    }
+
+    /// <inheritdoc/>
+    public override void LowerPassDeadline(long nowMicros, ref long nextDeadline)
+    {
+        if (HasPassWork && nowMicros < nextDeadline)
+        {
+            nextDeadline = nowMicros;
+        }
+    }
+
+    /// <inheritdoc/>
+    public override bool ShouldAutoFlush(int channelIndex)
+    {
+        int local = _localOf[channelIndex];
+        ChannelDefinition channel = _channels[local];
+        if (!channel.AutoFlushOnFull)
+        {
+            return false;
+        }
+
+        int threshold = channel.AutoFlushBytes > 0 ? channel.AutoFlushBytes : 4096;
+        return _send[local].QueueBytes >= threshold;
     }
 
     /// <summary>The lifecycle phase of a channel's send stream (game thread; tests).</summary>
@@ -247,9 +301,16 @@ internal sealed unsafe partial class ReliableOrderedEngine : ChannelEngine
         long expiry = request.Options.ExpiryMicros > 0 ? request.Options.ExpiryMicros : _expiryMicros[local];
         if (expiry > 0)
         {
-            // Counted from the first scheduler pass after this admission, which resolves it (PeerCore.StampExpiry): no
-            // clock is read here (ADR 0008 invariant 9), and a stale pass stamp can never pre-age the message.
-            _core.StampExpiry(slot, expiry);
+            if (channel.ExpiryFromSend || request.Options.ExpiryFromSend)
+            {
+                _core.StampExpiryAbsolute(slot, _core.Clock.NowMicros + expiry);
+            }
+            else
+            {
+                // Counted from the first scheduler pass after this admission, which resolves it (PeerCore.StampExpiry): no
+                // clock is read here (ADR 0008 invariant 9), and a stale pass stamp can never pre-age the message.
+                _core.StampExpiry(slot, expiry);
+            }
         }
 
         ref SendEntry entry = ref entries[slot];
@@ -287,6 +348,7 @@ internal sealed unsafe partial class ReliableOrderedEngine : ChannelEngine
         }
 
         int local = _localOf[channelIndex];
+        _needsFlushAfterStart[local] = false;
         ref OrderedSendState send = ref _send[local];
         if (send.QueueHead < 0)
         {
@@ -301,6 +363,10 @@ internal sealed unsafe partial class ReliableOrderedEngine : ChannelEngine
                 _core.ClearChannelDirty(channelIndex);
                 return;
             case StreamPhase.Starting:
+                // A flush pass tried to drain queued messages while the first Start is still unconfirmed: ensure
+                // NoticeKind.Started triggers a follow-up flush automatically.
+                _needsFlushAfterStart[local] = true;
+                return;
             case StreamPhase.Refused:
                 return;
             case StreamPhase.Blocked:
@@ -525,6 +591,7 @@ internal sealed unsafe partial class ReliableOrderedEngine : ChannelEngine
             send.CarriersOutstanding = 0;
             send.StartCarrier = -1;
             send.Phase = StreamPhase.NoStream;
+            _needsFlushAfterStart[local] = false;
             _txStreams[local] = default;
             _txSerials[local] = 0;
             ref OrderedRecvState recv = ref _recv[local];
@@ -1057,6 +1124,10 @@ internal sealed unsafe partial class ReliableOrderedEngine : ChannelEngine
                     {
                         send.Phase = StreamPhase.Open;
                         send.StartCarrier = -1;
+                        if (send.QueueHead >= 0)
+                        {
+                            _needsFlushAfterStart[notice.Local] = true;
+                        }
                     }
 
                     break;
@@ -1244,8 +1315,34 @@ internal sealed unsafe partial class ReliableOrderedEngine : ChannelEngine
         }
 
         uint requestId = message.Header.RequestId;
+        int rawLength = message.Header.RawLength;
+        if (rawLength == 0 && TakesCredit(requestId) && _core.TryGetTransportHandler(message.ChannelIndex, out TransportMessageHandler? direct))
+        {
+            ReceiveHeader directHeader = new()
+            {
+                Channel = message.Channel,
+                Key = message.Header.Key,
+                Sequence = 0,
+                Length = length,
+                RawLength = 0,
+                ReceivedMicros = message.NowMicros,
+                SenderTick = 0,
+                Epoch = _core.Epoch,
+                PeerIndex = _core.Peer.Index,
+                RequestId = requestId,
+                Flags = requestId != 0 ? ReceiveFlags.IsRequest : ReceiveFlags.None,
+            };
+            if (direct!(_core.Peer, in directHeader, message.Chunk))
+            {
+                ref ChannelRecvCounters directCounters = ref _core.RecvCounters(message.ChannelIndex);
+                directCounters.Received++;
+                directCounters.Bytes += length;
+                return StreamConsume.Continue;
+            }
+        }
+
         bool credited = TakesCredit(requestId);
-        int limitedLength = _core.LimitedStagingLength(length, message.Header.RawLength);
+        int limitedLength = _core.LimitedStagingLength(length, rawLength);
         CreditTake take = credited ? _core.Credit.TryTake(message.ChannelIndex, length, limitedLength) : CreditTake.Unlimited;
         if (take == CreditTake.Blocked)
         {
@@ -1280,7 +1377,6 @@ internal sealed unsafe partial class ReliableOrderedEngine : ChannelEngine
 
         ReceiveEntry entry = default;
         entry.Channel = message.Channel;
-        int rawLength = message.Header.RawLength;
         entry.Flags = rawLength > 0 ? ReceiveFlags.Compressed : ReceiveFlags.None;
         if (requestId != 0)
         {
@@ -1368,7 +1464,10 @@ internal sealed unsafe partial class ReliableOrderedEngine : ChannelEngine
         {
             // Sized for every live stream's notices between two drains; cannot happen.
             _core.Counters.CallbackFaults++;
+            return;
         }
+
+        _core.NoteTransportWork();
     }
 
     /// <summary>

@@ -85,6 +85,20 @@ public sealed class MsQuicSettings
     /// <summary>A builder with the client defaults of ARCHITECTURE §7 (keep-alive every 10 s).</summary>
     public static MsQuicSettings Client() => new() { KeepAliveInterval = TimeSpan.FromSeconds(10) };
 
+    /// <summary>
+    /// Low-latency QUIC transport preset: 1 ms max ACK delay (<see cref="MaxAckDelayMs"/>), pacing disabled
+    /// (<see cref="PacingEnabled"/>), zero-copy direct sends (<see cref="SendBufferingEnabled"/> = <see langword="false"/>),
+    /// and standard client keep-alive when <paramref name="client"/> is <see langword="true"/>.
+    /// </summary>
+    /// <param name="client">True for client posture (10 s keep-alive), false for server posture.</param>
+    public static MsQuicSettings LowLatency(bool client = false) => new()
+    {
+        KeepAliveInterval = client ? TimeSpan.FromSeconds(10) : TimeSpan.Zero,
+        MaxAckDelayMs = 1,
+        PacingEnabled = false,
+        SendBufferingEnabled = false,
+    };
+
     /// <summary>A builder with every property null, i.e. pure MsQuic defaults.</summary>
     public static MsQuicSettings Empty => new()
     {

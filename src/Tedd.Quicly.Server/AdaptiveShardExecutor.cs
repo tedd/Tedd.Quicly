@@ -4,6 +4,7 @@ using System.Runtime.ExceptionServices;
 using System.Runtime.InteropServices;
 using Tedd.Quicly.Core.Memory;
 using Tedd.Quicly.Core.Session;
+using Tedd.Quicly.Core.Time;
 
 namespace Tedd.Quicly.Server;
 
@@ -67,8 +68,10 @@ internal sealed class AdaptiveShardExecutor : IDisposable
     private volatile bool _stop;
     private int _disposed;
 
-    // Autonomous mode signals (indexed by shard 1.._logicalShards-1; index 0 unused).
+    // Autonomous mode signals (index 0 used when AutonomousCoordinator is enabled; 1.._logicalShards-1 for shard workers).
     private readonly HybridShardSignal[]? _autonomousSignals;
+    private readonly WorkerState? _coordinatorWorker;
+    private readonly bool _useHighResClockWait;
 
     public AdaptiveShardExecutor(QuiclyServer server, ServerShardOptions options, int slotCapacity)
     {
@@ -100,9 +103,20 @@ internal sealed class AdaptiveShardExecutor : IDisposable
             _workers[i] = new WorkerState(i, _wordCount);
         }
 
-        if (options.Mode == ShardExecutionMode.AdaptiveAutonomous && bgCount > 0)
+        IClock clock = server.Clock;
+        _useHighResClockWait = ReferenceEquals(clock, MonotonicClock.Instance)
+            || ReferenceEquals(clock, CoarseMonotonicClock.Instance)
+            || clock is CachedClock;
+
+        if (options.Mode == ShardExecutionMode.AdaptiveAutonomous && (bgCount > 0 || options.AutonomousCoordinator))
         {
             _autonomousSignals = new HybridShardSignal[_logicalShards];
+            if (options.AutonomousCoordinator)
+            {
+                _autonomousSignals[0] = new HybridShardSignal(initialSpinBudget: 64);
+                _coordinatorWorker = new WorkerState(-1, _wordCount);
+            }
+
             for (int s = 1; s < _logicalShards; s++)
             {
                 _autonomousSignals[s] = new HybridShardSignal(initialSpinBudget: 64);
@@ -141,7 +155,7 @@ internal sealed class AdaptiveShardExecutor : IDisposable
     /// <summary>Starts dedicated shard workers when operating in <see cref="ShardExecutionMode.AdaptiveAutonomous"/>.</summary>
     public void StartIfAutonomous()
     {
-        if (_options.Mode != ShardExecutionMode.AdaptiveAutonomous || _workers.Length == 0 || _stop)
+        if (_options.Mode != ShardExecutionMode.AdaptiveAutonomous || (_workers.Length == 0 && _coordinatorWorker is null) || _stop)
         {
             return;
         }
@@ -153,6 +167,26 @@ internal sealed class AdaptiveShardExecutor : IDisposable
             _options.PreferPhysicalCoresInL3,
             _options.AllowCrossL3Spillover,
             _options.PreferLargeCacheL3);
+
+        int spawned = 0;
+        if (_coordinatorWorker is { } coord)
+        {
+            ProcessorMask mask = _currentPlacement.ShardMasks.Length > 0
+                ? _currentPlacement.ShardMasks[0]
+                : ProcessorMask.None;
+            coord.DesiredGroup = mask.Group;
+            coord.DesiredMask = mask.Mask;
+            coord.StartShard = 0;
+            coord.EndShard = 1;
+            Thread coordThread = new(AutonomousCoordinatorLoop)
+            {
+                IsBackground = true,
+                Name = "quicly-shard-0",
+            };
+            coord.Thread = coordThread;
+            coordThread.Start(coord);
+            spawned++;
+        }
 
         for (int i = 0; i < _workers.Length; i++)
         {
@@ -172,9 +206,10 @@ internal sealed class AdaptiveShardExecutor : IDisposable
             };
             w.Thread = thread;
             thread.Start(w);
+            spawned++;
         }
 
-        Volatile.Write(ref _spawnedWorkers, _workers.Length);
+        Volatile.Write(ref _spawnedWorkers, spawned);
     }
 
     /// <summary>Signals an autonomous worker thread for <paramref name="shardIndex"/> (no-op in tick-driven mode).</summary>
@@ -718,6 +753,32 @@ internal sealed class AdaptiveShardExecutor : IDisposable
         }
     }
 
+    private void AutonomousCoordinatorLoop(object? state)
+    {
+        WorkerState w = (WorkerState)state!;
+        HybridShardSignal signal = _autonomousSignals![0];
+        ApplyAffinityIfChanged(w);
+
+        while (!_stop)
+        {
+            ApplyAffinityIfChanged(w);
+            int dispatched = _server.PollAll();
+            _server.FlushShardZeroAutonomous();
+
+            if (_stop)
+            {
+                break;
+            }
+
+            if (dispatched > 0)
+            {
+                continue;
+            }
+
+            WaitForAutonomousDeadline(signal, _server.GetCoordinatorNextDeadlineMicros());
+        }
+    }
+
     private void AutonomousWorkerLoop(object? state)
     {
         WorkerState w = (WorkerState)state!;
@@ -729,35 +790,45 @@ internal sealed class AdaptiveShardExecutor : IDisposable
         {
             ApplyAffinityIfChanged(w);
             int dispatched = _server.PollShard(shard);
-            _server.FlushShard(shard, _server.CurrentHostTick);
+            _server.FlushShardDue(shard, _server.CurrentHostTick);
 
             if (_stop)
             {
                 break;
             }
 
-            // Compute next wakeup timeout from shard's earliest poll/flush deadline (bounded 1..25 ms).
             if (dispatched > 0)
             {
-                // Active traffic: check immediately once more before sleeping.
                 continue;
             }
 
-            long nextDeadline = _server.GetShardNextDeadlineMicros(shard);
-            int waitMs = 10;
-            if (nextDeadline != long.MaxValue)
-            {
-                long remainingMicros = nextDeadline - _server.Clock.NowMicros;
-                if (remainingMicros <= 0)
-                {
-                    continue;
-                }
-
-                waitMs = (int)Math.Clamp((remainingMicros + 999) / 1000, 1, 25);
-            }
-
-            signal.Wait(waitMs, maxSpinIterations: 64);
+            WaitForAutonomousDeadline(signal, _server.GetShardNextDeadlineMicros(shard));
         }
+    }
+
+    private void WaitForAutonomousDeadline(HybridShardSignal signal, long nextDeadline)
+    {
+        if (nextDeadline == long.MaxValue)
+        {
+            signal.Wait(timeoutMilliseconds: 10, maxSpinIterations: 64);
+            return;
+        }
+
+        IClock clock = _server.Clock;
+        long remainingMicros = nextDeadline - clock.NowMicros;
+        if (remainingMicros <= 0)
+        {
+            return;
+        }
+
+        if (_useHighResClockWait)
+        {
+            signal.WaitUntilMicros(nextDeadline, clock, maxSpinIterations: 64);
+            return;
+        }
+
+        int waitMs = (int)Math.Clamp((remainingMicros + 999) / 1000, 1, 25);
+        signal.Wait(waitMs, maxSpinIterations: 64);
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -801,10 +872,16 @@ internal sealed class AdaptiveShardExecutor : IDisposable
 
         if (_autonomousSignals is not null)
         {
-            for (int s = 1; s < _autonomousSignals.Length; s++)
+            for (int s = 0; s < _autonomousSignals.Length; s++)
             {
                 _autonomousSignals[s]?.Signal();
             }
+        }
+
+        if (_coordinatorWorker is { Thread: { } coordThread } coord && coordThread != Thread.CurrentThread)
+        {
+            coordThread.Join(2000);
+            coord.Thread = null;
         }
 
         for (int i = 0; i < _workers.Length; i++)
@@ -829,6 +906,7 @@ internal sealed class AdaptiveShardExecutor : IDisposable
         }
 
         Stop();
+        _coordinatorWorker?.Signal.Dispose();
         for (int i = 0; i < _workers.Length; i++)
         {
             _workers[i].Signal.Dispose();
@@ -836,7 +914,7 @@ internal sealed class AdaptiveShardExecutor : IDisposable
 
         if (_autonomousSignals is not null)
         {
-            for (int s = 1; s < _autonomousSignals.Length; s++)
+            for (int s = 0; s < _autonomousSignals.Length; s++)
             {
                 _autonomousSignals[s]?.Dispose();
             }

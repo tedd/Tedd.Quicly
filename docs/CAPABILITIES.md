@@ -7,7 +7,37 @@ side services, game replication helpers, and deterministic simulation testing.
 
 For wire details see [PROTOCOL.md](PROTOCOL.md); for internal architecture and sizing see
 [ARCHITECTURE.md](ARCHITECTURE.md); for counter diagnostics see [TROUBLESHOOTING.md](TROUBLESHOOTING.md);
-for measured performance see [docs/benchmarks/](benchmarks/).
+for measured performance see [docs/benchmarks/](benchmarks/); for the hosted web reference see
+[tedd.no/Tedd.Quicly/docs.html](https://tedd.no/Tedd.Quicly/docs.html).
+
+---
+
+## Quick Opt-In Guide (Upgrading to v0.2.8+)
+
+**No breaking changes and no wire changes.** All new scheduling knobs are sender-local and excluded from
+`ChannelTable.Hash`, so clients and servers can upgrade independently and opt in per channel or per send:
+
+1. **Enable low-latency presets:** switch to `PeerOptions.LowLatency()` (`AckDelay = 0`, `GroupMinInterval = 0`,
+   `FlushInterval = 1 ms`) and `MsQuicTransportOptions.LowLatency()` (`MaxAckDelayMs = 1`, `PacingEnabled = false`,
+   `SendBufferingEnabled = false`). On dedicated single-tenant hosts, optionally call
+   `MsQuicApi.Instance.TryConfigureExecution(MsQuicExecutionConfig.CreateAdaptive(500, affinitize: true), out _)`
+   before opening the first connection.
+2. **Switch client loops to event-driven waiting:** replace fixed sleep intervals with
+   `await client.WaitForWorkAsync(maxWait, ct); client.Poll();` — `Poll()` now automatically calls
+   `peer.FlushDue()` when any flush window is due and preserves/chains your `PeerOptions.WorkSignal`.
+3. **Enable bounded flush windows & send-side coalescing on high-rate state channels:** set
+   `FlushWindowMicros`, `HoldUntilFlushWindow = true`, `CoalesceOnSend = true`, `AutoFlushOnFull = true`,
+   and `ExpiryFromSend = true` on keyed `UnreliableSequenced` channels — or pass
+   `SendOptions.Windowed(TimeSpan)` per send.
+4. **Send urgent messages and RPCs immediately:** pass `SendOptions.Immediate` to `Send*`,
+   `SendRequestAsync(..., SendOptions.Immediate, ct)`, and `Respond(in req, payload, SendOptions.Immediate)`
+   (including from background threads when `PeerOptions.ThreadSafeSend = true`).
+5. **Opt into zero-hop direct reflexes where sub-60 µs RTT matters:** register an inline
+   `RegisterTransportHandler` on unreliable channels and reply with `TrySendDatagramDirect` (lock-free,
+   0 B allocation, any thread).
+6. **Eliminate manual server poll loops (optional):** set `ServerShardOptions.Mode = ShardExecutionMode.AdaptiveAutonomous`
+   and `ServerShardOptions.AutonomousCoordinator = true` so Shard 0 and worker shards wake immediately on
+   peer work and flush sub-tick windows via high-resolution Windows waitable timers.
 
 ---
 

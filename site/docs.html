@@ -1,0 +1,370 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#10262c">
+  <meta name="description" content="Complete documentation, opt-in low-latency upgrade guide, API reference, and tuning recipes for Tedd.QUICLY.">
+  <title>Documentation — Tedd.QUICLY</title>
+  <script>document.documentElement.classList.add('js')</script>
+  <link rel="stylesheet" href="styles.css">
+  <script src="app.js" defer></script>
+  <link rel="stylesheet" href="https://tedd.no/shared/project.css">
+  <script src="https://tedd.no/shared/project.js"></script>
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to content</a>
+
+  <header class="site-header">
+    <a class="brand" href="index.html" aria-label="Tedd.QUICLY home">
+      <span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i><i></i></span>
+      <span>TEDD<span class="brand-slash">/</span>QUICLY</span>
+    </a>
+    <nav aria-label="Primary navigation">
+      <a href="index.html#modes">Delivery modes</a>
+      <a href="index.html#scheduling">Scheduling</a>
+      <a href="index.html#benchmarks">Benchmarks</a>
+      <a href="docs.html" style="color: var(--aqua-dark);">Docs</a>
+      <a href="https://github.com/tedd/Tedd.QUICLY">Source</a>
+      <a class="nav-cta" href="#opt-in">v0.2.8 Opt-In</a>
+    </nav>
+  </header>
+
+  <main id="main">
+    <section class="docs-hero" id="top">
+      <div class="docs-hero-inner">
+        <p class="eyebrow"><span></span> Tedd.QUICLY Documentation</p>
+        <h1>Capabilities, opt-in low-latency<br><em>&amp; tuning guide.</em></h1>
+        <p class="lede">Everything you need to adopt Tedd.QUICLY v0.2.8: six delivery semantics on one UDP port, sender-local flush windows and O(1) coalescing, sub-60 µs zero-hop direct reflexes, zero-copy buffer ownership, L3-aware adaptive sharding, WebTransport, and ACME.</p>
+        <div class="actions">
+          <a class="button primary" href="#opt-in">v0.2.8 Client Opt-In Guide <span aria-hidden="true">↓</span></a>
+          <a class="button secondary" href="index.html#benchmarks">View Benchmarks</a>
+          <a class="button secondary" href="https://github.com/tedd/Tedd.QUICLY">GitHub Repository <span aria-hidden="true">↗</span></a>
+        </div>
+      </div>
+    </section>
+
+    <div class="docs-shell">
+      <aside class="docs-toc" aria-label="Documentation sections">
+        <p class="docs-toc-title">On this page</p>
+        <ul>
+          <li><a href="#opt-in">1. v0.2.8 Client Opt-In Guide</a></li>
+          <li><a href="#packages">2. Packages &amp; Targets</a></li>
+          <li><a href="#modes">3. Channels &amp; Delivery Modes</a></li>
+          <li><a href="#scheduling">4. Send Scheduling Spectrum</a></li>
+          <li><a href="#direct">5. Zero-Hop Direct Reflex</a></li>
+          <li><a href="#memory">6. Memory &amp; Receive Paths</a></li>
+          <li><a href="#hosting">7. Client &amp; Server Hosting</a></li>
+          <li><a href="#carriers">8. Transports, HTTP &amp; ACME</a></li>
+          <li><a href="#recipes">9. Tuning Recipes</a></li>
+          <li><a href="#deep-dives">10. Deep-Dive Docs</a></li>
+        </ul>
+        <div class="docs-toc-divider"></div>
+        <ul>
+          <li><a href="index.html">← Back to overview</a></li>
+          <li><a href="https://www.nuget.org/packages/Tedd.Quicly.Core">NuGet Packages ↗</a></li>
+        </ul>
+      </aside>
+
+      <div class="docs-content">
+        <section class="docs-section" id="opt-in">
+          <p class="eyebrow">Upgrading to v0.2.8</p>
+          <h2>Client &amp; Server Opt-In Low-Latency Guide</h2>
+          <p>Release <strong>v0.2.8</strong> removes every low-latency bottleneck across Core, Client, Server, and MsQuic while keeping default tick-batched behavior untouched. Opt in per channel or per send depending on what each traffic class needs.</p>
+
+          <div class="docs-callout">
+            <strong>Zero breaking changes &amp; zero wire changes:</strong> All seven new scheduling options on <code>ChannelOptions</code> are sender-local and excluded from <code>ChannelTable.Hash</code>. Clients and servers can upgrade independently and remain 100% wire-compatible with earlier 0.2.x peers.
+          </div>
+
+          <h3>Step 1 — Enable the low-latency presets</h3>
+          <p>Switch from tick-oriented defaults to the low-latency presets on both the session and the MsQuic transport:</p>
+          <div class="docs-code">
+            <div class="window-bar"><span></span><span></span><span></span><b>Presets.cs</b><button type="button" data-copy="var peerOptions = PeerOptions.LowLatency();              // AckDelay = 0, GroupMinInterval = 0, FlushInterval = 1 ms&#10;var transportOptions = MsQuicTransportOptions.LowLatency(); // MaxAckDelay = 1 ms, Pacing = false, SendBuffering = false&#10;&#10;// Optional (dedicated single-tenant bare-metal hosts only, before first connection):&#10;MsQuicApi.Instance.TryConfigureExecution(&#10;    MsQuicExecutionConfig.CreateAdaptive(pollingIdleTimeoutUs: 500, affinitize: true), out _);">Copy</button></div>
+            <pre><code><span class="code-keyword">var</span> peerOptions = <span class="code-type">PeerOptions</span>.<span class="code-call">LowLatency</span>();              <span class="code-comment">// AckDelay = 0, GroupMinInterval = 0, FlushInterval = 1 ms</span>
+<span class="code-keyword">var</span> transportOptions = <span class="code-type">MsQuicTransportOptions</span>.<span class="code-call">LowLatency</span>(); <span class="code-comment">// MaxAckDelay = 1 ms, Pacing = false, SendBuffering = false</span>
+
+<span class="code-comment">// Optional (dedicated single-tenant bare-metal hosts only, before first connection):</span>
+<span class="code-type">MsQuicApi</span>.Instance.<span class="code-call">TryConfigureExecution</span>(
+    <span class="code-type">MsQuicExecutionConfig</span>.<span class="code-call">CreateAdaptive</span>(pollingIdleTimeoutUs: <span class="code-number">500</span>, affinitize: <span class="code-keyword">true</span>), <span class="code-keyword">out</span> _);</code></pre>
+          </div>
+
+          <h3>Step 2 — Use event-driven waiting on <code>QuiclyClient</code></h3>
+          <p>Replace fixed-sleep client loops with <code>WaitForWorkAsync</code>. <code>QuiclyClient.Poll()</code> now automatically calls <code>peer.FlushDue()</code> whenever any channel flush window elapses, and any caller-provided <code>PeerOptions.WorkSignal</code> is preserved and chained:</p>
+          <div class="docs-code">
+            <div class="window-bar"><span></span><span></span><span></span><b>ClientLoop.cs</b><button type="button" data-copy="while (!ct.IsCancellationRequested)&#10;{&#10;    await client.WaitForWorkAsync(TimeSpan.FromMilliseconds(50), ct);&#10;    client.Poll(); // dispatches receives, completions, and auto-flushes due windows&#10;}">Copy</button></div>
+            <pre><code><span class="code-keyword">while</span> (!ct.IsCancellationRequested)
+{
+    <span class="code-keyword">await</span> client.<span class="code-call">WaitForWorkAsync</span>(<span class="code-type">TimeSpan</span>.<span class="code-call">FromMilliseconds</span>(<span class="code-number">50</span>), ct);
+    client.<span class="code-call">Poll</span>(); <span class="code-comment">// dispatches receives, completions, and auto-flushes due windows</span>
+}</code></pre>
+          </div>
+
+          <h3>Step 3 — Cache &amp; coalesce rapid updates in a bounded window</h3>
+          <p>For high-rate state updates (positions, inputs, telemetry), combine <code>FlushWindowMicros</code>, <code>HoldUntilFlushWindow</code>, <code>CoalesceOnSend</code>, and <code>AutoFlushOnFull</code>. You can also pass a one-off window per send with <code>SendOptions.Windowed(TimeSpan)</code>:</p>
+          <div class="docs-code">
+            <div class="window-bar"><span></span><span></span><span></span><b>WindowedChannel.cs</b><button type="button" data-copy="var channels = ChannelTable.Create()&#10;    .Add(3, &quot;state&quot;, ChannelMode.UnreliableSequenced, o =&gt;&#10;    {&#10;        o.Keyed = true;&#10;        o.KeySpace = KeySpace.Dense(1023);&#10;        o.CoalesceOnSend = true;        // overwrite unsent queued values per key in O(1)&#10;        o.CoalesceOnReceive = true;     // deliver only the newest queued value per key&#10;        o.FlushWindowMicros = 2_000;    // flush within 2 ms of the first queued update&#10;        o.HoldUntilFlushWindow = true;  // isolate from unrelated Immediate sends&#10;        o.AutoFlushOnFull = true;       // flush immediately if a full datagram fills up&#10;        o.ExpiryMicros = 30_000;        // discard if unsent after 30 ms&#10;        o.ExpiryFromSend = true;        // count expiry from Send* call, not first flush&#10;    })&#10;    .Build();&#10;&#10;// Or override per send:&#10;peer.SendCopy(new SendHeader(3, entityId), payload, SendOptions.Windowed(TimeSpan.FromMilliseconds(2)));">Copy</button></div>
+            <pre><code><span class="code-keyword">var</span> channels = <span class="code-type">ChannelTable</span>.<span class="code-call">Create</span>()
+    .<span class="code-call">Add</span>(<span class="code-number">3</span>, <span class="code-string">"state"</span>, <span class="code-type">ChannelMode</span>.UnreliableSequenced, o =&gt;
+    {
+        o.Keyed = <span class="code-keyword">true</span>;
+        o.KeySpace = <span class="code-type">KeySpace</span>.<span class="code-call">Dense</span>(<span class="code-number">1023</span>);
+        o.CoalesceOnSend = <span class="code-keyword">true</span>;        <span class="code-comment">// overwrite unsent queued values per key in O(1)</span>
+        o.CoalesceOnReceive = <span class="code-keyword">true</span>;     <span class="code-comment">// deliver only the newest queued value per key</span>
+        o.FlushWindowMicros = <span class="code-number">2_000</span>;    <span class="code-comment">// flush within 2 ms of the first queued update</span>
+        o.HoldUntilFlushWindow = <span class="code-keyword">true</span>;  <span class="code-comment">// isolate from unrelated Immediate sends</span>
+        o.AutoFlushOnFull = <span class="code-keyword">true</span>;       <span class="code-comment">// flush immediately if a full datagram fills up</span>
+        o.ExpiryMicros = <span class="code-number">30_000</span>;        <span class="code-comment">// discard if unsent after 30 ms</span>
+        o.ExpiryFromSend = <span class="code-keyword">true</span>;        <span class="code-comment">// count expiry from Send* call, not first flush</span>
+    })
+    .<span class="code-call">Build</span>();
+
+<span class="code-comment">// Or override per send:</span>
+peer.<span class="code-call">SendCopy</span>(<span class="code-keyword">new</span> <span class="code-type">SendHeader</span>(<span class="code-number">3</span>, entityId), payload, <span class="code-type">SendOptions</span>.<span class="code-call">Windowed</span>(<span class="code-type">TimeSpan</span>.<span class="code-call">FromMilliseconds</span>(<span class="code-number">2</span>)));</code></pre>
+          </div>
+
+          <h3>Step 4 — Send urgent messages and RPCs immediately</h3>
+          <p>Pass <code>SendOptions.Immediate</code> on any datagram, stream send, <code>SendRequestAsync</code>, or <code>Respond</code> (including foreign-thread responses when <code>PeerOptions.ThreadSafeSend = true</code>):</p>
+          <div class="docs-code">
+            <div class="window-bar"><span></span><span></span><span></span><b>ImmediateRpc.cs</b><button type="button" data-copy="// Immediate datagram or stream message&#10;peer.SendCopy(new SendHeader(2), payload, SendOptions.Immediate);&#10;&#10;// Immediate reliable ordered RPC request&#10;var lease = await peer.SendRequestAsync(&#10;    new SendHeader(4), requestBytes, TimeSpan.FromSeconds(2), SendOptions.Immediate, ct);&#10;try { /* use lease.Span */ } finally { peer.Release(in lease); }&#10;&#10;// Immediate RPC response on the receiver&#10;peer.Respond(in requestHeader, replyBytes, SendOptions.Immediate);">Copy</button></div>
+            <pre><code><span class="code-comment">// Immediate datagram or stream message</span>
+peer.<span class="code-call">SendCopy</span>(<span class="code-keyword">new</span> <span class="code-type">SendHeader</span>(<span class="code-number">2</span>), payload, <span class="code-type">SendOptions</span>.Immediate);
+
+<span class="code-comment">// Immediate reliable ordered RPC request</span>
+<span class="code-keyword">var</span> lease = <span class="code-keyword">await</span> peer.<span class="code-call">SendRequestAsync</span>(
+    <span class="code-keyword">new</span> <span class="code-type">SendHeader</span>(<span class="code-number">4</span>), requestBytes, <span class="code-type">TimeSpan</span>.<span class="code-call">FromSeconds</span>(<span class="code-number">2</span>), <span class="code-type">SendOptions</span>.Immediate, ct);
+<span class="code-keyword">try</span> { <span class="code-comment">/* use lease.Span */</span> } <span class="code-keyword">finally</span> { peer.<span class="code-call">Release</span>(<span class="code-keyword">in</span> lease); }
+
+<span class="code-comment">// Immediate RPC response on the receiver</span>
+peer.<span class="code-call">Respond</span>(<span class="code-keyword">in</span> requestHeader, replyBytes, <span class="code-type">SendOptions</span>.Immediate);</code></pre>
+          </div>
+
+          <h3>Step 5 — Opt into zero-hop direct reflexes or autonomous server shards</h3>
+          <p>For sub-60 µs datagram reflexes without waiting for <code>Poll()</code>/<code>Flush()</code>, see <a href="#direct" style="color: var(--aqua); font-weight: 600;">Section 5 (Zero-Hop Direct Reflex)</a>. For zero-poll-loop servers with high-resolution Windows waitable-timer deadlines, set <code>serverOptions.Sharding.Mode = ShardExecutionMode.AdaptiveAutonomous</code> and <code>AutonomousCoordinator = true</code> (<a href="#hosting" style="color: var(--aqua); font-weight: 600;">Section 7</a>).</p>
+        </section>
+
+        <section class="docs-section" id="packages">
+          <p class="eyebrow">NuGet Packages</p>
+          <h2>Packages &amp; Targets</h2>
+          <p>All library packages target <code>net11.0</code> (primary) and <code>net10.0</code>, are <code>IsAotCompatible</code>, and have strict downward dependencies so you only reference what you need.</p>
+          <div class="docs-table-wrap">
+            <table class="docs-table">
+              <thead><tr><th>Package</th><th>Platform</th><th>Purpose</th></tr></thead>
+              <tbody>
+                <tr><td><strong>Tedd.Quicly.Core</strong></td><td>Anywhere (browser-safe)</td><td><code>QuiclyPeer</code>, <code>ChannelTable</code>, 6 delivery engines, scheduling &amp; coalescing, direct reflex pool, <code>SlabAllocator</code>, native rings, LZ4, xxHash64, fast clocks, <code>ITransport</code></td></tr>
+                <tr><td><strong>Tedd.Quicly.Client</strong></td><td>Anywhere</td><td><code>QuiclyClient</code>: connect, auth, exponential-backoff reconnect with jitter, in-place session resume, <code>WaitForWorkAsync</code>, auto <code>FlushDue</code></td></tr>
+                <tr><td><strong>Tedd.Quicly.Server</strong></td><td>Native</td><td><code>QuiclyServer</code>: admission, rate limits, session tokens, <code>PeerSet</code>/<code>SendShared</code>, L3-aware <code>CpuTopology</code> &amp; <code>AdaptiveShardExecutor</code>, <code>AutonomousCoordinator</code>, high-res waitable timers, ACME binding</td></tr>
+                <tr><td><strong>Tedd.Quicly.Transport.MsQuic</strong></td><td>Windows / Linux / macOS</td><td>NativeAOT MsQuic bindings, raw QUIC (<code>quicly/1</code>), WebTransport-over-HTTP/3 (<code>h3</code>), <code>MsQuicExecutionConfig</code>, certificate hot swap, SPKI pinning</td></tr>
+                <tr><td><strong>Tedd.Quicly.Http3</strong></td><td>Anywhere</td><td>Pure-managed HTTP/3 framing, QPACK static + Huffman, RFC 9297 HTTP Datagrams, WebTransport capsules</td></tr>
+                <tr><td><strong>Tedd.Quicly.Http</strong></td><td>Native</td><td>Hardened HTTP/1.1 server (plain + TLS with ClientHello ALPN peek), static files, ACME <code>http-01</code> &amp; <code>tls-alpn-01</code> responders</td></tr>
+                <tr><td><strong>Tedd.Quicly.Acme</strong></td><td>Native</td><td>RFC 8555 ACME v2 client for any CA (Let's Encrypt, ZeroSSL, Buypass, Google Trust Services), EAB, <code>http-01</code>/<code>tls-alpn-01</code>/<code>dns-01</code>, ARI renewal</td></tr>
+                <tr><td><strong>Tedd.Quicly.Replication</strong></td><td>Anywhere</td><td>Optional game helpers: entity IDs, bit packing, quantization, SIMD delta codec, snapshot history, input prediction/reconciliation, interpolation, dedup</td></tr>
+                <tr><td><strong>Tedd.Quicly.Testing</strong></td><td>Anywhere</td><td>Deterministic <code>SimulatedNetwork</code>/<code>SimulatedTransport</code> + <code>VirtualClock</code>, 28-scenario <code>TransportConformance</code> suite, test certs, <code>FakeAcmeServer</code></td></tr>
+              </tbody>
+            </table>
+          </div>
+        </section>
+
+        <section class="docs-section" id="modes">
+          <p class="eyebrow">Channel Semantics</p>
+          <h2>Channels &amp; Six Delivery Modes</h2>
+          <p>Both endpoints build the same immutable <code>ChannelTable</code> and validate compatibility at handshake via a canonical 64-bit xxHash64 <code>TableHash</code>. Channel IDs <code>2..63</code> encode in 1 byte (<code>64..16383</code> in 2 bytes); channel 0 is control and channel 1 is packed containers.</p>
+          <div class="docs-table-wrap">
+            <table class="docs-table">
+              <thead><tr><th>ChannelMode</th><th>Wire Carrier</th><th>Guarantees</th><th>Best Used For</th></tr></thead>
+              <tbody>
+                <tr><td><code>UnreliableUnordered</code></td><td>QUIC DATAGRAM</td><td>Lossy, unordered, 1-byte minimum header</td><td>Bullets, hit markers, effects, reflex pings</td></tr>
+                <tr><td><code>UnreliableSequenced</code></td><td>QUIC DATAGRAM + 16/32-bit seq</td><td>Lossy, per-key newest-wins on a 64-bit channel clock (idle keys never wrap stale)</td><td>Positions, aim, animation at 20–120 Hz</td></tr>
+                <tr><td><code>ReliableOrdered</code></td><td>Persistent unidirectional stream</td><td>Guaranteed FIFO per channel; optional <code>RequestResponse</code> correlation</td><td>RPCs, chat, inventory, authoritative commands</td></tr>
+                <tr><td><code>ReliableUnordered</code></td><td>One unidirectional stream per flush group</td><td>Guaranteed; independent groups eliminate cross-group head-of-line blocking</td><td>Independent gameplay events, combat triggers</td></tr>
+                <tr><td><code>ReliableLatest</code></td><td>Versioned DATAGRAMs + coalesced <code>LatestAck</code> + retries (large values auto-upgrade to abortable stream)</td><td>Intermediate versions dropped/superseded; latest version guaranteed while epoch lives</td><td>Health bars, scores, replicated entity state</td></tr>
+                <tr><td><code>Bulk</code></td><td>Dedicated low-priority stream(s)</td><td>Chunked, cwnd-capped, per-range xxHash64 checksum, progress, cancel, resume</td><td>Maps, patches, world snapshots up to 2<sup>62</sup>−1 bytes</td></tr>
+              </tbody>
+            </table>
+          </div>
+          <ul class="docs-list">
+            <li><strong>Keyed channels &amp; retirement:</strong> use <code>KeySpace.Dense(maxKey)</code> for O(1) direct indexing or <code>KeySpace.Hashed</code> (open-addressed fmix64 SoA table). Free per-key state on both sides with <code>peer.RetireKey(channel, key)</code>.</li>
+            <li><strong>In-place LZ4 compression:</strong> enable <code>ChannelCompression.Lz4</code> (auto-skips payloads below <code>MinCompressSize</code> or incompressible blocks). Drained reliable channels decode in place with stack-resident margins so decode never stalls on buffer allocation.</li>
+            <li><strong>Fragmentation &amp; bulk objects:</strong> unreliable channels can opt into <code>Fragmentation = true</code> (up to 8 fragments, bounded reassembly). <code>SendBulkObjectAsync</code> / <code>BulkObjectRouter</code> tile objects of arbitrary size into checksummed ranges with bounded in-flight windows and per-range retry.</li>
+          </ul>
+        </section>
+
+        <section class="docs-section" id="scheduling">
+          <p class="eyebrow">Timing &amp; Batching</p>
+          <h2>Send Scheduling Spectrum</h2>
+          <p>QUICLY separates <strong>what guarantee a message has</strong> (channel mode) from <strong>when it leaves the host</strong> (scheduling policy). Mix and match any pattern per channel or per send:</p>
+          <div class="docs-table-wrap">
+            <table class="docs-table">
+              <thead><tr><th>Pattern</th><th>Configuration</th><th>Measured / Observed Behavior</th></tr></thead>
+              <tbody>
+                <tr><td><strong>Tick-batched</strong></td><td>Default (<code>SendMode.Buffered</code>, <code>FlushWindowMicros = 0</code>)</td><td>Packs into containers until explicit <code>Flush()</code> (or opportunistic piggyback on an <code>Immediate</code> send). 239 ns/msg packed (4.18M/s, 0 B alloc).</td></tr>
+                <tr><td><strong>Time-windowed</strong></td><td><code>ChannelOptions.FlushWindowMicros</code> or <code>SendOptions.Windowed(...)</code></td><td>Caches for up to the window and arms <code>NextFlushDeadlineMicros</code>; flushed by <code>FlushDue()</code> (auto-driven in <code>QuiclyClient.Poll()</code> &amp; <code>QuiclyServer</code>).</td></tr>
+                <tr><td><strong>Strict window hold</strong></td><td><code>HoldUntilFlushWindow = true</code></td><td>Prevents unrelated <code>Immediate</code> sends or early <code>FlushDue()</code> from flushing this channel early, maximizing batching and coalescing. Explicit <code>Flush()</code>, channel-local <code>Immediate</code>, or <code>AutoFlushOnFull</code> still flush immediately.</td></tr>
+                <tr><td><strong>Send-side coalescing</strong></td><td><code>CoalesceOnSend = true</code> (keyed <code>UnreliableSequenced</code>; always on for <code>ReliableLatest</code>)</td><td>Replaces unsent queued entries for the same key in O(1) (<code>Superseded</code> if tracked). <strong>119.3 ns/update (8.38M/s, 0 B alloc)</strong> — 800 updates collapse to 1 packed datagram (100× reduction).</td></tr>
+                <tr><td><strong>Auto-flush on full</strong></td><td><code>AutoFlushOnFull = true</code>, optional <code>AutoFlushBytes</code></td><td>Flushes immediately when queued bytes fill a datagram payload, sealed group, or 4 KiB ordered chunk. <strong>227.1 ns/msg (4.40M/s, 0 B alloc)</strong>.</td></tr>
+                <tr><td><strong>Immediate &amp; Immediate RPC</strong></td><td><code>SendOptions.Immediate</code> / <code>ImmediateTracked</code></td><td>Bypasses batching delay, sets <code>DGRAM_PRIORITY</code>, opens group streams immediately, and flushes RPC requests/responses at once. <strong>68.2–72.4 µs p50</strong> default / <strong>54.8–61.7 µs</strong> bare-metal (0 B alloc).</td></tr>
+                <tr><td><strong>Expiry &amp; DropWhenBlocked</strong></td><td><code>ExpiryFromSend</code>; per-channel / per-send <code>DropWhenBlocked</code></td><td>Choose creation-anchored vs first-pass expiry (PROTOCOL.md §4.5) and override MsQuic <code>CANCEL_ON_BLOCKED</code> per channel or per datagram.</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </section>
+
+        <section class="docs-section" id="direct">
+          <p class="eyebrow">Ultra-Low Latency</p>
+          <h2>Zero-Hop Direct Transport Reflex</h2>
+          <p>When even a single game-thread <code>Poll()</code>/<code>Flush()</code> hop is too much (reflex probes, clock sync, HFT/telemetry ticks, or relay forwarding), register a <code>TransportMessageHandler</code> on an unfragmented, uncompressed unreliable channel and reply via <code>TrySendDatagramDirect</code>:</p>
+          <div class="docs-code">
+            <div class="window-bar"><span></span><span></span><span></span><b>DirectReflex.cs</b><button type="button" data-copy="serverPeer.RegisterTransportHandler(2, static (QuiclyPeer peer, in ReceiveHeader header, ReadOnlySpan&lt;byte&gt; payload) =&gt;&#10;{&#10;    peer.TrySendDatagramDirect(new SendHeader(2), payload, priority: true);&#10;    return true; // true = consumed inline; false = fall through to Poll()/Drain()&#10;});">Copy</button></div>
+            <pre><code>serverPeer.<span class="code-call">RegisterTransportHandler</span>(<span class="code-number">2</span>, <span class="code-keyword">static</span> (<span class="code-type">QuiclyPeer</span> peer, <span class="code-keyword">in</span> <span class="code-type">ReceiveHeader</span> header, <span class="code-type">ReadOnlySpan</span>&lt;<span class="code-keyword">byte</span>&gt; payload) =&gt;
+{
+    peer.<span class="code-call">TrySendDatagramDirect</span>(<span class="code-keyword">new</span> <span class="code-type">SendHeader</span>(<span class="code-number">2</span>), payload, priority: <span class="code-keyword">true</span>);
+    <span class="code-keyword">return</span> <span class="code-keyword">true</span>; <span class="code-comment">// true = consumed inline; false = fall through to Poll()/Drain()</span>
+});</code></pre>
+          </div>
+          <div class="docs-callout warn">
+            <strong>Transport-thread safety rules:</strong> <code>TransportMessageHandler</code> runs directly on the MsQuic worker thread. Keep it lock-free, allocation-free, and under ~1 µs. Never call game-thread-only members (<code>Poll</code>, <code>Flush</code>, <code>SendCopy</code>) inside it — only <code>TrySendDatagramDirect</code> or atomic operations.
+          </div>
+          <p><code>TrySendDatagramDirect</code> uses a lock-free 32-slot × 1,536 B native <code>DirectDatagramPool</code>, is safe from any thread, updates thread-safe peer datagram statistics, and achieves <strong>57.7 µs p50</strong> real MsQuic loopback RTT out of the box (<strong>41.0 µs p50</strong> bare-metal, <strong>523.4 ns</strong> simulated, <strong>0 B allocated</strong>).</p>
+        </section>
+
+        <section class="docs-section" id="memory">
+          <p class="eyebrow">Zero-Allocation Hot Path</p>
+          <h2>Memory Ownership &amp; Receive Paths</h2>
+          <p>Hot-path state lives in 64-byte-aligned native struct arrays backed by a hardware-adaptive lock-free sharded <code>SlabAllocator</code> (8–32 free-list shards, 64 B → 256 KiB classes). Pool exhaustion is always an explicit <code>SendStatus.OutOfBuffers</code>, never a GC pause.</p>
+          <div class="docs-table-wrap">
+            <table class="docs-table">
+              <thead><tr><th>Send API</th><th>App Copies</th><th>Best Used For</th></tr></thead>
+              <tbody>
+                <tr><td><code>SendCopy(h, ReadOnlySpan&lt;byte&gt;, o)</code></td><td>1 copy into slab</td><td>Mutable / stack / locked game structs</td></tr>
+                <tr><td><code>RentBuffer(n)</code> + <code>SendOwned(h, lease, len, o)</code></td><td>0 copies</td><td>Serializing directly into QUICLY native memory</td></tr>
+                <tr><td><code>SendPinned(h, byte* ptr, len, o)</code></td><td>0 copies, no handle</td><td>Native memory or pinned arrays</td></tr>
+                <tr><td><code>SendBorrowed(h, ReadOnlyMemory&lt;byte&gt;, o)</code></td><td>0 copies (pins)</td><td>Ordinary managed arrays until <code>BufferReleased</code></td></tr>
+                <tr><td><code>SendGather(h, ReadOnlySpan&lt;BufferLease&gt;, o)</code></td><td>0 copies for 1 page</td><td>Multi-page pre-serialized payloads (up to 8 pages)</td></tr>
+                <tr><td><code>SendShared(h, table, sharedLease, len, o)</code></td><td>0 copies across N peers</td><td>Server fan-out via <code>QuiclyServer.SendShared(peerSet, ...)</code></td></tr>
+                <tr><td><code>SendAsync(h, ReadOnlyMemory&lt;byte&gt;, o, ct)</code></td><td>Awaits admission</td><td>Async producers applying back-pressure on full queues</td></tr>
+                <tr><td><code>TrySendDatagramDirect(h, span, priority)</code></td><td>1 copy into direct pool</td><td>Any-thread / inline transport-thread reflex datagrams</td></tr>
+              </tbody>
+            </table>
+          </div>
+          <ul class="docs-list">
+            <li><strong>Multi-producer sends:</strong> set <code>PeerOptions.ThreadSafeSend = true</code> to enqueue <code>SendCopy</code>, <code>SendOwned</code>, <code>SendGather</code>, and <code>Respond</code> from background threads into a lock-free Vyukov MPSC ring drained on the owner thread.</li>
+            <li><strong>Three receive styles:</strong> pooled <code>RegisterHandler</code> (with <code>Retain</code>/<code>Release</code> and batched <code>ReturnMany</code>), batch <code>Drain(channel, Span&lt;ReceivedMessage&gt;)</code> for ECS loops, or zero-copy <code>IReceiveRouter</code>/<code>IBulkObjectRouter</code> direct into caller memory.</li>
+            <li><strong>Per-channel isolation:</strong> unread reliable channels hold back only their own QUIC streams via <code>ReceiveCredit</code> (<code>BacklogHolds</code>); unread unreliable channels bound backlog oldest-first (<code>DrainQueueDrops</code>).</li>
+            <li><strong>Zero-allocation diagnostics:</strong> <code>GetStatistics(out PeerStatistics)</code> and <code>GetChannelStatistics(id, out ChannelStatistics)</code> expose RTT, jitter, cwnd, datagram outcomes, expiries, supersessions, and ring high-water marks.</li>
+          </ul>
+        </section>
+
+        <section class="docs-section" id="hosting">
+          <p class="eyebrow">Host Infrastructure</p>
+          <h2>Client &amp; L3-Adaptive Server Hosting</h2>
+          <div class="docs-card-grid">
+            <article class="docs-card">
+              <h4>QuiclyClient</h4>
+              <p>Connects with cancellation and auth tokens, reconnects with exponential backoff + jitter, and resumes sessions <strong>in place</strong> on the same <code>QuiclyPeer</code> (preserving handlers, <code>Index</code>, <code>Tag</code>, and statistics). Exposes <code>WaitForWorkAsync</code>, split poll/flush deadlines, chained <code>WorkSignal</code>, and auto <code>FlushDue()</code> inside <code>Poll()</code>.</p>
+            </article>
+            <article class="docs-card">
+              <h4>QuiclyServer + L3 Sharding</h4>
+              <p>Two-stage <code>IAdmissionPolicy</code>, per-IP rate limiting, session tokens/replay guard, and <code>PeerSet</code> + <code>SendShared</code> broadcasts. <code>CpuTopology</code> discovers L3 cache domains and confines shards to the last L3 domain with proportional spillover, hysteresis, AVX2 deadline scans, and co-tenant contention relaxation.</p>
+            </article>
+            <article class="docs-card">
+              <h4>AutonomousCoordinator &amp; High-Res Timers</h4>
+              <p>Enable <code>ShardExecutionMode.AdaptiveAutonomous</code> + <code>AutonomousCoordinator = true</code> to run Shard 0 autonomously with zero manual poll loop (<strong>93.4 µs</strong> RPC p50; <strong>76.2 µs</strong> bare-metal). <code>HybridShardSignal.WaitUntilMicros</code> uses a &lt;500 µs spin + NativeAOT Windows <code>CREATE_WAITABLE_TIMER_HIGH_RESOLUTION</code> for <strong>2.38 ms p50</strong> loopback precision on a 2.0 ms window (vs 15.56 ms standard Windows wait).</p>
+            </article>
+            <article class="docs-card">
+              <h4>Fast Monotonic Clocks</h4>
+              <p><code>CoarseMonotonicClock</code> (3.50 ns via Windows <code>QueryInterruptTime</code> / Linux <code>CLOCK_MONOTONIC_COARSE</code>, 8.7× faster than QPC) automatically stamps data-plane receives while Ping/Pong stays exact. <code>CachedClock</code> (0.58 ns, 52× faster) auto-refreshes once per <code>QuiclyServer</code> wave.</p>
+            </article>
+          </div>
+          <div class="docs-code">
+            <div class="window-bar"><span></span><span></span><span></span><b>AutonomousServer.cs</b><button type="button" data-copy="var serverOptions = new ServerOptions&#10;{&#10;    Channels = channels,&#10;    PeerOptions = PeerOptions.LowLatency(),&#10;};&#10;serverOptions.Sharding.Mode = ShardExecutionMode.AdaptiveAutonomous;&#10;serverOptions.Sharding.AutonomousCoordinator = true;&#10;&#10;var listener = new MsQuicTransportListener(endPoint, certificate, MsQuicTransportOptions.LowLatency());&#10;await using var server = new QuiclyServer(serverOptions, listener);&#10;server.PeerAdmitted += peer =&gt; peer.RegisterHandler(4, static (p, in req, data) =&gt;&#10;    p.Respond(in req, data, SendOptions.Immediate));&#10;await server.StartAsync(ct);">Copy</button></div>
+            <pre><code><span class="code-keyword">var</span> serverOptions = <span class="code-keyword">new</span> <span class="code-type">ServerOptions</span>
+{
+    Channels = channels,
+    PeerOptions = <span class="code-type">PeerOptions</span>.<span class="code-call">LowLatency</span>(),
+};
+serverOptions.Sharding.Mode = <span class="code-type">ShardExecutionMode</span>.AdaptiveAutonomous;
+serverOptions.Sharding.AutonomousCoordinator = <span class="code-keyword">true</span>;
+
+<span class="code-keyword">var</span> listener = <span class="code-keyword">new</span> <span class="code-type">MsQuicTransportListener</span>(endPoint, certificate, <span class="code-type">MsQuicTransportOptions</span>.<span class="code-call">LowLatency</span>());
+<span class="code-keyword">await using var</span> server = <span class="code-keyword">new</span> <span class="code-type">QuiclyServer</span>(serverOptions, listener);
+server.PeerAdmitted += peer =&gt; peer.<span class="code-call">RegisterHandler</span>(<span class="code-number">4</span>, <span class="code-keyword">static</span> (p, <span class="code-keyword">in</span> req, data) =&gt;
+    p.<span class="code-call">Respond</span>(<span class="code-keyword">in</span> req, data, <span class="code-type">SendOptions</span>.Immediate));
+<span class="code-keyword">await</span> server.<span class="code-call">StartAsync</span>(ct);</code></pre>
+          </div>
+        </section>
+
+        <section class="docs-section" id="carriers">
+          <p class="eyebrow">Carriers &amp; Ecosystem</p>
+          <h2>Transports, WebTransport, ACME, Replication &amp; Testing</h2>
+          <ul class="docs-list">
+            <li><strong>Raw QUIC (<code>MsQuicTransport</code>, ALPN <code>quicly/1</code>):</strong> NativeAOT bindings, L3-ordered all-physical non-Core-0 <code>MsQuicExecutionConfig</code> (ideal-processor hints + 250 µs idle poll; bare-metal <code>affinitize: true</code> opt-in), <code>ConnectionOpenInPartition</code>, single-segment send fast paths, reference-counted certificate hot swap, and <code>SystemRoots</code> / <code>PinnedSpki</code> / <code>Callback</code> validation.</li>
+            <li><strong>WebTransport over HTTP/3 (<code>WebTransportListener</code> / <code>WebTransportConnector</code>, ALPN <code>h3</code>):</strong> identical <code>ITransport</code> contract with zero-copy gather framing for RFC 9297 datagram prefixes and draft §4.2 stream preambles. Passes the full 28-scenario conformance suite.</li>
+            <li><strong>HTTP/1.1 &amp; RFC 8555 ACME v2 (<code>Tedd.Quicly.Http</code> + <code>Tedd.Quicly.Acme</code>):</strong> plain + TLS HTTP/1.1 side server with ClientHello ALPN peek, static files, and automatic certificate provisioning &amp; ARI renewal via <code>http-01</code>, <code>tls-alpn-01</code>, or <code>dns-01</code> with any ACME CA.</li>
+            <li><strong>Game Replication (<code>Tedd.Quicly.Replication</code>):</strong> entity IDs, bit packing, quantization, AVX2/SIMD delta encoding, acknowledged snapshot history, client prediction/reconciliation, interpolation, event deduplication, and tick estimation.</li>
+            <li><strong>Deterministic Testing (<code>Tedd.Quicly.Testing</code>):</strong> <code>SimulatedNetwork</code> + <code>VirtualClock</code> reproduce exact loss, jitter, reorder, bandwidth caps, and disconnects on a single thread; includes <code>TestCertificates</code> and <code>FakeAcmeServer</code>.</li>
+          </ul>
+        </section>
+
+        <section class="docs-section" id="recipes">
+          <p class="eyebrow">Quick Reference</p>
+          <h2>Configuration Recipes by Scenario</h2>
+          <div class="docs-table-wrap">
+            <table class="docs-table">
+              <thead><tr><th>Scenario</th><th>Recommended Configuration</th></tr></thead>
+              <tbody>
+                <tr><td><strong>Competitive FPS / Action (60–128 Hz)</strong></td><td><code>PeerOptions.LowLatency()</code> + <code>MsQuicTransportOptions.LowLatency()</code>; inputs on <code>UnreliableSequenced</code> with <code>SendOptions.Immediate</code> + <code>ExpiryFromSend = true</code>; entity snapshots with <code>KeySpace.Dense</code> + <code>CoalesceOnSend</code> + <code>CoalesceOnReceive</code> + <code>FlushWindowMicros = 2_000</code> + <code>HoldUntilFlushWindow = true</code> + <code>AutoFlushOnFull = true</code>; combat triggers on <code>ReliableUnordered</code>; RPCs on <code>ReliableOrdered</code> (<code>Immediate</code>).</td></tr>
+                <tr><td><strong>High-Peer MMO Server (256–1,024+ peers)</strong></td><td><code>QuiclyServer</code> with <code>AdaptiveTickDriven</code> (auto L3 confinement + spillover), <code>CachedClock</code> on <code>ServerOptions.PeerOptions.Clock</code>, <code>PeerSet</code> + <code>SendShared</code> broadcasts, sized via <code>ExpectedPeers</code>, and <code>QueueLimitBytes</code> on client-writable reliable channels.</td></tr>
+                <tr><td><strong>Ultra-Low-Latency Reflex / RPC Service</strong></td><td><code>AdaptiveAutonomous</code> + <code>AutonomousCoordinator = true</code>; <code>QuiclyClient</code> with <code>WaitForWorkAsync</code> + <code>Poll()</code>; <code>MsQuicTransportOptions.LowLatency()</code> (+ bare-metal <code>affinitize: true</code> on dedicated hosts). Use <code>RegisterTransportHandler</code> + <code>TrySendDatagramDirect</code> for 41–58 µs reflexes or immediate <code>SendRequestAsync</code>/<code>Respond</code> for 55–93 µs reliable RPCs.</td></tr>
+                <tr><td><strong>Large Assets / World Streaming</strong></td><td>Low-priority <code>Bulk</code> channel (<code>Priority = 16..32</code>), <code>SendBulkObjectAsync</code> + <code>BulkObjectRouter</code>, <code>BulkShareOfCongestionWindow = 0.5</code>, optional LZ4 chunk compression, per-range xxHash64 checksums.</td></tr>
+                <tr><td><strong>Browser / WebTransport</strong></td><td><code>WebTransportListener.CreateMsQuic(...)</code> (ALPN <code>h3</code>) with ACME TLS provisioning; identical <code>ChannelTable</code> and session logic above <code>ITransport</code>.</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </section>
+
+        <section class="docs-section" id="deep-dives">
+          <p class="eyebrow">Repository Reference</p>
+          <h2>Deep-Dive Documentation</h2>
+          <div class="docs-card-grid">
+            <article class="docs-card">
+              <h4>Capabilities &amp; Tuning Guide</h4>
+              <p>Complete markdown handbook of every package, delivery mode, scheduling option, and recipe.</p>
+              <a href="https://github.com/tedd/Tedd.QUICLY/blob/main/docs/CAPABILITIES.md">docs/CAPABILITIES.md ↗</a>
+            </article>
+            <article class="docs-card">
+              <h4>Architecture &amp; Memory Sizing</h4>
+              <p>Layering, <code>ITransport</code> contract, threading model, native memory tables, and security defaults.</p>
+              <a href="https://github.com/tedd/Tedd.QUICLY/blob/main/docs/ARCHITECTURE.md">docs/ARCHITECTURE.md ↗</a>
+            </article>
+            <article class="docs-card">
+              <h4>Wire Protocol v1</h4>
+              <p>Normative frame formats, varints, canonical table hash, sequence clocks, congestion &amp; limits.</p>
+              <a href="https://github.com/tedd/Tedd.QUICLY/blob/main/docs/PROTOCOL.md">docs/PROTOCOL.md ↗</a>
+            </article>
+            <article class="docs-card">
+              <h4>Troubleshooting &amp; Counters</h4>
+              <p>Map any dropped, expired, held, or delayed message directly to the exact statistics counter.</p>
+              <a href="https://github.com/tedd/Tedd.QUICLY/blob/main/docs/TROUBLESHOOTING.md">docs/TROUBLESHOOTING.md ↗</a>
+            </article>
+            <article class="docs-card">
+              <h4>Release Notes &amp; Status</h4>
+              <p>Upgrade notes, breaking/behavioral changes, test counts (10,128 passing), and module status.</p>
+              <a href="https://github.com/tedd/Tedd.QUICLY/blob/main/docs/RELEASE-NOTES.md">docs/RELEASE-NOTES.md ↗</a>
+            </article>
+            <article class="docs-card">
+              <h4>Benchmark Records</h4>
+              <p>Full methodology, 10-block confirmatory tables, L3 placement matrix, and loopback RTT distributions.</p>
+              <a href="https://github.com/tedd/Tedd.QUICLY/tree/main/docs/benchmarks">docs/benchmarks/ ↗</a>
+            </article>
+          </div>
+        </section>
+      </div>
+    </div>
+  </main>
+
+  <footer>
+    <a class="brand" href="index.html"><span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i><i></i></span><span>TEDD/QUICLY</span></a>
+    <p>Game communication over QUIC for .NET.</p>
+    <div><a href="index.html">Home</a><a href="docs.html">Docs</a><a href="https://github.com/tedd/Tedd.QUICLY">Source</a><a href="https://github.com/tedd/Tedd.QUICLY/blob/main/LICENSE">Apache-2.0</a></div>
+  </footer>
+</body>
+</html>
